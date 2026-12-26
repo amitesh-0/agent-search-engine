@@ -1,10 +1,13 @@
+import re
 import sys
 
 from .config import ORIGIN
+from .exa import exa_search
 from .models import FindBody
-from .produck import produck_search
-from .search import find_source_results, query_variants, rank_source_results
+from .search import extra_queries, find_source_results, query_variants, rank_source_results
 from .text import age_days, normalize_term, words
+
+FIXTURE_QUERY_RE = re.compile(r"\b(?:pine\s+harbor|ferry|gull\s+island)\b", re.I)
 
 # shortcut: local fixture index only; source.search_url is handled above it
 index = [
@@ -26,9 +29,24 @@ index = [
 
 
 async def find_web_results(query, role, max_age):
-    for variant in query_variants(query, role)[:2]:
-        items = await produck_search(variant)
-        results = rank_source_results(items, query, role, max_age)
+    collected = []
+    seen = set()
+
+    async def add_variant(variant):
+        for item in await exa_search(variant):
+            url = item.get("url") or ""
+            if url and url not in seen:
+                seen.add(url)
+                collected.append(item)
+
+    variants = query_variants(query, role)
+    await add_variant(variants[0])
+    results = rank_source_results(collected, query, role, max_age)
+    if results:
+        return results
+    for variant in variants[1:2] + extra_queries(query, role)[:1]:
+        await add_variant(variant)
+        results = rank_source_results(collected, query, role, max_age)
         if results:
             return results
     return []
@@ -49,9 +67,11 @@ async def run_find(body: FindBody):
     try:
         web_results = await find_web_results(query, role, max_age)
     except Exception as error:
-        print(f"produck search failed: {error}", file=sys.stderr)
+        print(f"search failed: {error}", file=sys.stderr)
     if web_results:
         return {"results": web_results}
+    if not FIXTURE_QUERY_RE.search(query):
+        return {"results": []}
 
     query_terms = {normalize_term(word) for word in words(query)}
     results = []

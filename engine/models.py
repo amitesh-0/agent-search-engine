@@ -16,7 +16,7 @@ class FindBody(BaseModel):
     query: str
     role: str | None = None
     freshness: Freshness | None = None
-    source: Source = None
+    source: Source | None = None
 
     @field_validator("query")
     @classmethod

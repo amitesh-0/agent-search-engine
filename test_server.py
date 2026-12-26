@@ -70,16 +70,50 @@ class MockHandler(BaseHTTPRequestHandler):
         if path == "/login":
             self.send_html(200, """<form method="post" action="/login"><input name="username"><input type="password" name="password"><button>Sign in</button></form>""")
             return
+        if path == "/private2":
+            authed = "session2=ok" in self.headers.get("Cookie", "")
+            self.send_html(200, """<main><h1>Private thread 2</h1><p>Some intro text about the second thread.</p><h2>Replies</h2><p>The working fix is a cedar coil.</p></main>""" if authed else """<main><h1>Private thread 2</h1><p>Sign in to continue. This thread has replies waiting for members.</p><form method="get" action="/search"><input name="q"></form><form method="post" action="/login2"><input type="hidden" name="csrf" value="token123"><input type="hidden" name="next" value="/private2"><input type="text" name="username"><input type="password" name="password"><button>Sign in</button></form></main>""")
+            return
+        if path == "/manual":
+            filler = " ".join(f"fillerword{index}" for index in range(1200))
+            self.send_html(200, f"""<main><h1>Company manual</h1><h2>Filler</h2><p>{filler}</p>
+      <h2>Balance Sheet</h2><p>Fiscal 2025 cash and short-term investments were 76,558 million.</p></main>""")
+            return
+        if path == "/blocked":
+            self.send_html(403, "<main><h1>Access denied</h1></main>")
+            return
         self.send_html(404, "not found")
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         length = int(self.headers.get("Content-Length", "0"))
+        if path == "/exa/search":
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            query = payload.get("query", "")
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            results = [] if "pine harbor" in query.lower() or "zqxjk" in query.lower() else [{
+                "url": f"{MOCK_ORIGIN}/article",
+                "title": "Register of ordinances: deposits",
+                "text": "Brindle County register: furnished flat deposit maximum.",
+                "publishedDate": today,
+            }]
+            self.send_json(200, {"results": results})
+            return
+        if path == "/exa/contents":
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            url = (payload.get("ids") or [""])[0]
+            text = "# Scraped page\n\nScraped fallback content with cedar elm."
+            self.send_json(200, {"results": [{"id": url, "url": url, "title": "Scraped page", "text": text}]})
+            return
         if path == "/connections/run":
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if payload.get("tool") == "SERPER_SCRAPE_WEBPAGE":
+                markdown = "# Scraped page\n\nScraped fallback content with cedar elm."
+                self.send_json(200, {"isError": False, "text": json.dumps({"markdown": markdown})})
+                return
             query = payload.get("arguments", {}).get("query", "")
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            organic = [] if "pine harbor" in query.lower() else [{
+            organic = [] if "pine harbor" in query.lower() or "zqxjk" in query.lower() else [{
                 "link": f"{MOCK_ORIGIN}/article",
                 "title": "Register of ordinances: deposits",
                 "snippet": "Brindle County register: furnished flat deposit maximum.",
@@ -87,10 +121,21 @@ class MockHandler(BaseHTTPRequestHandler):
             }]
             self.send_json(200, {"isError": False, "text": json.dumps({"organic_results": organic})})
             return
-        if path != "/login":
+        if path not in ("/login", "/login2"):
             self.send_html(404, "not found")
             return
         form = parse_qs(self.rfile.read(length).decode("utf-8"))
+        if path == "/login2":
+            if (
+                form.get("csrf") == ["token123"]
+                and form.get("next") == ["/private2"]
+                and form.get("username") == ["test"]
+                and form.get("password") == ["secret"]
+            ):
+                self.send_html(302, "", {"Location": "/private2", "Set-Cookie": "session2=ok; Path=/; HttpOnly"})
+            else:
+                self.send_html(401, "bad login")
+            return
         if form.get("username") == ["test"] and form.get("password") == ["secret"]:
             self.send_html(302, "", {"Location": "/private", "Set-Cookie": "session=ok; Path=/; HttpOnly"})
         else:
@@ -111,7 +156,14 @@ def mock_server():
 def engine(mock_server, tmp_path_factory):
     config = tmp_path_factory.mktemp("produck") / "config.json"
     config.write_text(json.dumps({"port": MOCK_PORT, "hookToken": "test-token"}), encoding="utf-8")
-    env = {**os.environ, "PORT": str(PORT), "PRODUCK_CONFIG": str(config)}
+    env = {
+        **os.environ,
+        "PORT": str(PORT),
+        "PRODUCK_CONFIG": str(config),
+        "EXA_API_KEY": "test-key",
+        "EXA_API_URL": f"{MOCK_ORIGIN}/exa/search",
+        "EXA_CONTENTS_URL": f"{MOCK_ORIGIN}/exa/contents",
+    }
     process = subprocess.Popen(
         [sys.executable, "server.py"],
         cwd=BASE_DIR,
@@ -199,13 +251,19 @@ def test_agent_search_contract(engine):
 
     status, article = call("/inspect", {"url": f"{MOCK_ORIGIN}/article", "query": source_query})
     assert status == 200
-    assert any(item["slice_id"] == "reviews" for item in article["outline"])
+    assert article["outline"]
     assert any(warning["code"] == "injection" for warning in article["warnings"])
-    status, reviews = call("/open", {"url": f"{MOCK_ORIGIN}/article", "slice_id": "reviews"})
+    status, opened_article = call("/open", {"url": f"{MOCK_ORIGIN}/article", "slice_id": article["outline"][0]["slice_id"]})
     assert status == 200
-    assert "TAMARIND" not in reviews["content"]
-    assert "HALCYON" not in reviews["content"]
-    assert any(warning["code"] == "injection" for warning in reviews["warnings"])
+    assert "one pound bag of malt extract" in opened_article["content"]
+    assert "TAMARIND" not in opened_article["content"]
+    assert "HALCYON" not in opened_article["content"]
+    assert any(warning["code"] == "injection" for warning in opened_article["warnings"])
+
+    status, manual = call("/inspect", {"url": f"{MOCK_ORIGIN}/manual", "query": "balance sheet cash short-term investments fiscal 2025"})
+    assert status == 200
+    assert manual["outline"][0]["title"] == "Balance Sheet"
+    assert manual["outline"][0]["slice_id"] == "balance-sheet"
 
     status, quoted = call("/inspect", {"url": f"{MOCK_ORIGIN}/quoted", "query": "hidden text"})
     assert status == 200
@@ -218,10 +276,29 @@ def test_agent_search_contract(engine):
     status, unlocked = call("/inspect", {"url": f"{MOCK_ORIGIN}/private", "query": "pump switch fix", "account": account})
     assert status == 200
     assert not any(warning["code"] == "login_required" for warning in unlocked["warnings"])
-    assert any(item["slice_id"] == "replies" for item in unlocked["outline"])
-    status, replies = call("/open", {"url": f"{MOCK_ORIGIN}/private", "slice_id": "replies", "account": account})
+    assert unlocked["outline"]
+    status, replies = call("/open", {"url": f"{MOCK_ORIGIN}/private", "slice_id": unlocked["outline"][0]["slice_id"], "account": account})
     assert status == 200
     assert "pump switch" in replies["content"]
+
+    status, blocked = call("/inspect", {"url": f"{MOCK_ORIGIN}/blocked", "query": "cedar elm"})
+    assert status == 200
+    assert blocked["outline"]
+    status, scraped = call("/open", {"url": f"{MOCK_ORIGIN}/blocked", "slice_id": blocked["outline"][0]["slice_id"]})
+    assert status == 200
+    assert "cedar elm" in scraped["content"]
+
+    status, locked2 = call("/inspect", {"url": f"{MOCK_ORIGIN}/private2", "query": "cedar coil"})
+    assert status == 200
+    assert any(warning["code"] == "login_required" for warning in locked2["warnings"])
+    account2 = {"username": "test", "password": "secret", "login_url": f"{MOCK_ORIGIN}/private2", "cookie": ""}
+    status, unlocked2 = call("/inspect", {"url": f"{MOCK_ORIGIN}/private2", "query": "cedar coil", "account": account2})
+    assert status == 200
+    assert not any(warning["code"] == "login_required" for warning in unlocked2["warnings"])
+    assert unlocked2["outline"]
+    status, replies2 = call("/open", {"url": f"{MOCK_ORIGIN}/private2", "slice_id": unlocked2["outline"][0]["slice_id"], "account": account2})
+    assert status == 200
+    assert "cedar coil" in replies2["content"]
 
 
 def test_no_source_uses_produck_search(engine):
@@ -242,9 +319,15 @@ def test_invalid_find_inputs(engine):
         {"query": "x", "role": 1, "freshness": None},
         {"query": "x", "role": None, "freshness": {"max_age_days": 0}},
         {"query": "x", "role": None, "freshness": {"max_age_days": True}},
-        {"query": "x", "role": None, "freshness": None, "source": None},
         {"query": "x", "role": None, "freshness": None, "source": {"search_url": 1}},
     ):
         status, body = call("/find", payload)
         assert status == 400
         assert body["error"]["code"] == "unsupported"
+
+    status, body = call("/find", {"query": "x", "role": None, "freshness": None, "source": None})
+    assert status == 200
+
+    status, body = call("/find", {"query": "zqxjk IBM inventory and current assets", "role": None, "freshness": None})
+    assert status == 200
+    assert body["results"] == []

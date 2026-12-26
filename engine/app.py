@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 from datetime import datetime, timezone
 
@@ -11,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
 from .config import BASE_DIR, EngineError
+from .extract import order_slices_by_query
 from .fetch import get_page
 from .find import run_find
 from .models import FindBody, InspectBody, OpenBody
@@ -63,23 +65,32 @@ app.mount("/fixtures", StaticFiles(directory=BASE_DIR / "fixtures"), name="fixtu
 
 @app.post("/find")
 async def find_endpoint(request: Request):
-    return await run_find(await parse_body(request, FindBody))
+    started = time.monotonic()
+    result = await run_find(await parse_body(request, FindBody))
+    debug_log({"event": "response", "path": "/find", "ms": round((time.monotonic() - started) * 1000, 1), "results": len(result["results"])})
+    return result
 
 
 @app.post("/inspect")
 async def inspect_endpoint(request: Request):
+    started = time.monotonic()
     body = await parse_body(request, InspectBody)
     page = await get_page(body.url, body.account)
-    return {"outline": [item["meta"] for item in page["slices"]], "warnings": page["warnings"]}
+    slices = order_slices_by_query(page["slices"], body.query)
+    debug_log({"event": "response", "path": "/inspect", "ms": round((time.monotonic() - started) * 1000, 1), "outline": len(slices), "warnings": len(page["warnings"])})
+    return {"outline": [item["meta"] for item in slices], "warnings": page["warnings"]}
 
 
 @app.post("/open")
 async def open_endpoint(request: Request):
+    started = time.monotonic()
     body = await parse_body(request, OpenBody)
     page = await get_page(body.url, body.account)
     slice_item = next((item for item in page["slices"] if item["meta"]["slice_id"] == body.slice_id), None)
     if not slice_item:
+        debug_log({"event": "response", "path": "/open", "ms": round((time.monotonic() - started) * 1000, 1), "error": "not_found"})
         return JSONResponse(send_error("not_found", "No such slice."), status_code=404)
+    debug_log({"event": "response", "path": "/open", "ms": round((time.monotonic() - started) * 1000, 1), "bytes": len(slice_item["content"].encode("utf-8"))})
     return {
         "slice_id": slice_item["meta"]["slice_id"],
         "kind": slice_item["meta"]["kind"],

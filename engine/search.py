@@ -1,15 +1,16 @@
 import json
 import math
 import re
+from datetime import date
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from cachetools import LRUCache
 
 from .config import EngineError
-from .extract import soup_of, visible_text
+from .extract import is_injection, soup_of, visible_text
 from .fetch import fetch_text, make_client
-from .text import STOP_WORDS, age_days, normalize_term, words
+from .text import STOP_WORDS, age_days, normalize_term, relation_hints, words
 
 search_cache = LRUCache(maxsize=50)
 
@@ -27,11 +28,28 @@ AFFILIATE_HOST_RE = re.compile(r"(?:^|[-.])(?:guide|guidance|reviews?|best|tips|
 EMP_VERB_RE = re.compile(r"\b(benchmarked?|measured|tested|i\s+ran|we\s+ran|experiment(?:ed)?|p9[59]|throughput|latency|req/s|jobs?/day|ops/sec)\b", re.I)
 EMP_UNIT_RE = re.compile(r"\b\d[\d,.]*\s*(?:ms|s|sec(?:onds?)?|req/s|jobs?/day|ops/sec|%|x|mb|gb)\b|\bp9[59]\b", re.I)
 FIRST_PERSON_RE = re.compile(r"\b(i|we)\s+(ran|tested|measured|benchmarked|tried)\b", re.I)
+SEC_QUERY_RE = re.compile(r"\b(10[- ]?[kq]|annual report|form 10|consolidated (?:balance sheets?|statements? (?:of )?(?:financial position|operations|cash flows))|financial statements?|balance sheet|inventor(?:y|ies)|total current assets|total assets|deferred tax|net property|property, plant)\b", re.I)
+LEGAL_QUERY_RE = re.compile(r"\b(case|supreme court|opinion|ruling|held|court|amendment|constitution|v\.)\b", re.I)
+MULTIHOP_RE = re.compile(r"\b(who|born|biography|namesake|laureate|founder|architect|designer|prize|first|history)\b", re.I)
+AUTHORITY_DOMAINS = (
+    (re.compile(r"\bdjango\b", re.I), ("docs.djangoproject.com",)),
+    (re.compile(r"\b(?:golang|go\s+(?:language|programming|feature|release|version|first|latest|previous|newest))\b|\bgo\s+1\.\d+\b", re.I), ("go.dev",)),
+    (re.compile(r"\bruby\b", re.I), ("ruby-lang.org",)),
+    (re.compile(r"\bsqlite\b", re.I), ("sqlite.org",)),
+    (re.compile(r"\b(acl|aclanthology|association for computational linguistics)\b", re.I), ("aclanthology.org",)),
+    (re.compile(r"\bpython\b", re.I), ("docs.python.org", "peps.python.org")),
+    (re.compile(r"\bcloudflare\b", re.I), ("developers.cloudflare.com",)),
+    (re.compile(r"\b(aws|lambda)\b", re.I), ("docs.aws.amazon.com",)),
+    (re.compile(r"\b(google cloud|cloud run)\b", re.I), ("cloud.google.com",)),
+)
 ROLE_EXPANSIONS = (
     (re.compile(r"\b(disaster|relief|emergency|crisis|humanitarian|rescue)\b", re.I), "crisis management emergency teams temporary foodservice"),
     (re.compile(r"\b(festival|event|concert|open[- ]air|planner|organizer)\b", re.I), "open-air festivals events crowds"),
     (re.compile(r"\b(community|course|training|workshop|class|official|school)\b", re.I), "community development culinary training"),
     (re.compile(r"\b(health|inspect\w*|regulat\w*|permit|compliance|safety)\b", re.I), "health requirements regulation inspection"),
+    (re.compile(r"\b(finance|financial|account\w*|billing|budget|procurement|purchas\w*|cfo|treasur\w*)\b", re.I), "pricing cost billing paid plan enterprise"),
+    (re.compile(r"\b(engineer\w*|developer|devops|platform|architect\w*|technical|backend|software)\b", re.I), "documentation limits runtime cpu memory architecture implementation"),
+    (re.compile(r"\b(security|compliance|risk|audit|privacy|infosec|governance|legal)\b", re.I), "security compliance soc 2 encryption isolation data protection policy"),
 )
 
 DEFAULT_WEIGHTS = {
@@ -45,8 +63,36 @@ DEFAULT_WEIGHTS = {
     "update": 0.8,
     "empirical": 0.5,
     "listicle": -1.5,
-    "role": 0.4,
-    "recency": 1.0,
+    "role": 3.5,
+    "recency": 1.25,
+    "authority": 1.0,
+    "official_ir": 2.2,
+    "version_match": 1.5,
+    "version_conflict": -1.2,
+    "future": -2.5,
+    "lts_match": 1.8,
+    "aggregator": -1.2,
+    "entity_coverage": 1.2,
+}
+YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+VERSION_QUERY_RE = re.compile(
+    r"\b(?:postgresql|postgres|python|django|ruby|sqlite|golang|go|node(?:\.js)?|java|react|kubernetes|k8s|mysql|php|laravel|rails|numpy|pandas)\s+v?(\d+(?:\.\d+)*)\b",
+    re.I,
+)
+DOTTED_VERSION_RE = re.compile(r"(?<![\d.])(\d+\.\d+(?:\.\d+)*)(?![\d.])")
+AS_OF_RE = re.compile(r"\bas of\s+(?:([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})|(\d{4})-(\d{2})-(\d{2}))", re.I)
+MONTHS = {name: index for index, name in enumerate(
+    ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"), 1
+)}
+AGGREGATOR_HOSTS = (
+    "scribd.com", "studocu.com", "coursehero.com", "quizlet.com", "slideshare.net", "issuu.com", "yumpu.com", "dokumen.pub",
+)
+ENTITY_SKIP = {
+    "a", "an", "the", "this", "that", "these", "those", "i", "we", "you", "it", "my", "our", "your",
+    "what", "which", "who", "whom", "whose", "how", "why", "when", "where", "is", "are", "was", "were",
+    "do", "does", "did", "can", "could", "would", "should", "will", "find", "tell", "show", "give", "me",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "first", "second", "third",
+    "latest", "newest", "previous", "most", "recent", "next", "last",
 }
 INTENT_WEIGHTS = {
     "recall_notice": {
@@ -95,10 +141,10 @@ def entity_phrases(query):
     phrases = []
     for match in re.finditer(r"\b[A-Z][A-Za-z0-9-]*(?:\s+[A-Z][A-Za-z0-9-]*)*\b", text):
         phrase = match.group(0).strip()
-        first = phrase.split()[0].lower()
-        if first in STOP_WORDS or first in {"what", "which", "find", "tell", "show", "give"}:
-            parts = phrase.split()
-            phrase = " ".join(parts[1:]) if len(parts) > 1 else ""
+        parts = phrase.split()
+        while parts and parts[0].lower() in ENTITY_SKIP:
+            parts = parts[1:]
+        phrase = " ".join(parts)
         if phrase and phrase not in phrases:
             phrases.append(phrase)
     return phrases
@@ -116,6 +162,203 @@ def role_expansion(role):
     return " ".join(terms)
 
 
+def authority_targets(query):
+    targets = []
+    if SEC_QUERY_RE.search(query):
+        targets.append("sec.gov")
+    if LEGAL_QUERY_RE.search(query):
+        targets.extend(["supreme.justia.com", "courtlistener.com", "law.cornell.edu", "supremecourt.gov", "loc.gov"])
+    for pattern, hosts in AUTHORITY_DOMAINS:
+        if pattern.search(query):
+            targets.extend(hosts)
+    if MULTIHOP_RE.search(query):
+        targets.append("en.wikipedia.org")
+    return list(dict.fromkeys(targets))
+
+
+def _detect_form(text):
+    value = (text or "").lower()
+    if re.search(r"(?:^|[^a-z0-9])10[-\s]?k(?:[^a-z0-9]|$)", value) or re.search(r"10k(?=\.|_|-|$)", value):
+        return "10-K"
+    if re.search(r"(?:^|[^a-z0-9])10[-\s]?q(?:[^a-z0-9]|$)", value) or re.search(r"10q(?=\.|_|-|$)", value):
+        return "10-Q"
+    if re.search(r"(?:^|[^a-z0-9])8[-\s]?k(?:[^a-z0-9]|$)", value):
+        return "8-K"
+    if re.search(r"(?:^|[^a-z0-9])20[-\s]?f(?:[^a-z0-9]|$)", value):
+        return "20-F"
+    if re.search(r"\bdef\s*14a\b", value):
+        return "DEF 14A"
+    return None
+
+
+def _query_form(query):
+    form = _detect_form(query)
+    if form:
+        return form
+    if re.search(r"\bannual report\b", query, re.I):
+        return "10-K"
+    if SEC_QUERY_RE.search(query):
+        if re.search(r"\b(?:fiscal year|full[- ]year|fy\s?(?:19|20)\d{2})\b", query, re.I):
+            return "10-K"
+        if re.search(r"\bquarterly\b", query, re.I):
+            return "10-Q"
+    return None
+
+
+def _years(text):
+    return {int(match.group(0)) for match in YEAR_RE.finditer(str(text))}
+
+
+def _is_sec_match(query):
+    return bool(SEC_QUERY_RE.search(query))
+
+
+def aggregator_score(item):
+    host = (urlsplit(item["url"]).hostname or "").lower()
+    return 1.0 if any(host == name or host.endswith("." + name) for name in AGGREGATOR_HOSTS) else 0.0
+
+
+def official_ir_score(item, query):
+    financial = _is_sec_match(query) or re.search(r"\b(?:investor relations|annual report|earnings|financial results|balance sheet|cash flows?)\b", query, re.I)
+    if not financial:
+        return 0.0
+    parts = urlsplit(item["url"])
+    host = (parts.hostname or "").lower()
+    if host.endswith("sec.gov") or host.endswith(".gov") or aggregator_score(item):
+        return 0.0
+    path = unquote(parts.path).lower()
+    title = (item.get("title") or "").lower()
+    if not re.search(r"investor|earnings|annual[-_]?report|balance[-_]?sheet|financial[-_ ](?:statements?|results?)|10-[kq]|sec[-_ ]filings?", f"{path} {title}"):
+        return 0.0
+    host_score, title_prefix = entity_features(item, entity_phrases(query))
+    if host_score >= 0.5 or title_prefix >= 1 or host.startswith(("investors.", "ir.")):
+        return 1.0
+    return 0.0
+
+
+def query_versions(query):
+    versions = []
+    for match in VERSION_QUERY_RE.finditer(query):
+        version = match.group(1)
+        if version not in versions:
+            versions.append(version)
+    for match in DOTTED_VERSION_RE.finditer(query):
+        version = match.group(1)
+        if version not in versions:
+            versions.append(version)
+    return versions
+
+
+def as_of_date(query):
+    match = AS_OF_RE.search(query)
+    if not match:
+        return None
+    try:
+        if match.group(4):
+            return date(int(match.group(4)), int(match.group(5)), int(match.group(6)))
+        month = MONTHS.get(match.group(1).lower())
+        if month:
+            return date(int(match.group(3)), month, int(match.group(2)))
+    except ValueError:
+        return None
+    return None
+
+
+def _version_present(hay, version):
+    return bool(re.search(rf"(?<![\d.]){re.escape(version)}(?:\.\d+)*(?![\d.])", hay))
+
+
+def date_match_features(item, query):
+    hay = f"{item.get('title', '')} {item.get('url', '')} {item.get('snippet', '')}"
+    versions = query_versions(query)
+    years = _years(query)
+    cutoff = as_of_date(query)
+    version_match = 0.0
+    version_conflict = 0.0
+    future = 0.0
+    if versions:
+        if any(_version_present(hay, version) for version in versions):
+            version_match = 1.0
+        elif DOTTED_VERSION_RE.search(hay) or re.search(r"/v?\d{1,2}(?:\.\d+)?/", hay):
+            version_conflict = 1.0
+    if years:
+        hay_years = _years(hay)
+        if hay_years & years:
+            version_match = 1.0
+        elif hay_years:
+            version_conflict = 1.0
+    if cutoff is not None:
+        item_date = item.get("date")
+        if item_date:
+            try:
+                if date.fromisoformat(item_date) > cutoff:
+                    future = 1.0
+            except (TypeError, ValueError):
+                pass
+        if not future:
+            hay_years = _years(hay)
+            if hay_years and min(hay_years) > cutoff.year and not (years and hay_years & years):
+                future = 1.0
+    lts_match = 1.0 if "lts" in query.lower() and "lts" in hay.lower() else 0.0
+    return version_match, version_conflict, future, lts_match
+
+
+def authority_score(item, query):
+    targets = authority_targets(query)
+    if not targets:
+        return 0.0
+    parts = urlsplit(item["url"])
+    host = (parts.hostname or "").lower()
+    path = unquote(parts.path).lower()
+    for target in targets:
+        if host == target or host.endswith("." + target):
+            if target == "sec.gov":
+                if "/archives/edgar/" not in path:
+                    return 0.6
+                hay = f"{item.get('url', '')} {item.get('title', '')} {item.get('snippet', '')}"
+                score = 1.0
+                form = _query_form(query)
+                if form:
+                    found = _detect_form(hay)
+                    if found and found != form:
+                        return 0.15
+                    if not found:
+                        score = min(score, 0.5)
+                years = _years(query)
+                hay_years = _years(hay)
+                if years:
+                    if not (years & hay_years):
+                        score = min(score, 0.3 if hay_years else 0.5)
+                return score
+            if target == "en.wikipedia.org":
+                return 0.7
+            return 1.0
+    if host.endswith(".gov") or host.startswith("docs."):
+        return 0.4
+    return 0.0
+
+
+def extra_queries(query, role=None):
+    cleaned = clean_query(query)
+    targets = authority_targets(query)
+    search_text = f"{cleaned} {role_expansion(role) or role}" if role else cleaned
+    extras = []
+    domain = next((target for target in targets if target != "en.wikipedia.org"), None)
+    if domain:
+        value = f"{search_text} site:{domain}"
+        if domain == "sec.gov" and "10-k" not in search_text.lower():
+            value += " 10-K"
+        extras.append(value)
+    if "en.wikipedia.org" in targets:
+        extras.append(f"{search_text} site:en.wikipedia.org")
+    existing = {item.lower() for item in query_variants(query, role)}
+    unique = []
+    for value in extras:
+        if value.lower() not in existing and value.lower() not in {item.lower() for item in unique}:
+            unique.append(value)
+    return unique[:2]
+
+
 def query_variants(query, role=None):
     cleaned = clean_query(query)
     core = core_query(cleaned)
@@ -126,6 +369,18 @@ def query_variants(query, role=None):
         content = [token for token in WORD_RE.findall(cleaned) if token.lower() not in STOP_WORDS and not ID_RE.fullmatch(token)]
         broad = " ".join(content[:2]) if content else cleaned
     values = [cleaned, core, broad]
+    _, hints = relation_hints(query)
+    additions = []
+    cleaned_lower = cleaned.lower()
+    for term in hints:
+        if term.lower() not in cleaned_lower and term not in additions:
+            additions.append(term)
+        if len(additions) >= 2:
+            break
+    if additions:
+        values.insert(0, f"{cleaned} {' '.join(additions)}")
+    if "go.dev" in authority_targets(query) and "golang" not in cleaned.lower():
+        values.insert(0, re.sub(r"\bgo\b", "golang", cleaned, count=1, flags=re.I))
     if role:
         values.insert(0, f"{cleaned} {role_expansion(role) or role}")
     variants = []
@@ -364,10 +619,28 @@ def entity_features(item, entities):
     return host_score, prefix
 
 
+def entity_coverage_score(item, entities):
+    if not entities:
+        return 0.0
+    terms = []
+    for entity in entities:
+        for word in re.findall(r"[a-z0-9]+", entity.lower()):
+            if len(word) >= 3 and word not in terms:
+                terms.append(word)
+    if not terms:
+        return 0.0
+    hay = " ".join((item.get("title") or "", item.get("snippet") or "", item.get("url") or "")).lower()
+    return sum(1 for term in terms if term in hay) / len(terms)
+
+
 def primary_source_score(item):
     parts = urlsplit(item["url"])
     hay = f"{parts.hostname or ''} {unquote(parts.path)} {item.get('title') or ''}"
     return 1.0 if PRIMARY_RE.search(hay) else 0.0
+
+
+def authority_feature(item, query):
+    return authority_score(item, query)
 
 
 def update_score(item):
@@ -467,6 +740,12 @@ def _trust_from_features(features, spam):
         + 0.12 * features["entity_host"]
         + 0.08 * features["update"]
         + 0.10 * features["empirical"]
+        + 0.08 * features["authority"]
+        + 0.10 * features["official_ir"]
+        + 0.05 * features["version_match"]
+        + 0.08 * features["entity_coverage"]
+        - 0.15 * features["aggregator"]
+        - 0.10 * features["future"]
         - 0.20 * features["listicle"]
         - (0.25 if spam else 0.0)
     )
@@ -543,7 +822,10 @@ def rank_candidates(items, query, role, max_age):
         title_terms = _stem_set(title)
         body_terms = _stem_set(f"{snippet} {path} {host}")
         hits = sum(1 for term in query_terms if term in title_terms or term in body_terms)
+        coverage = entity_coverage_score(item, entities)
         if query_terms and not hits and not exact_ids and not entities:
+            continue
+        if entities and coverage == 0.0 and hits < 2:
             continue
 
         hay = f"{title} {item['url']} {snippet}"
@@ -558,6 +840,10 @@ def rank_candidates(items, query, role, max_age):
         phrase_snippet = sum(1 for phrase in phrases if phrase in snippet_lower) / len(phrases) if phrases else 0.0
         entity_host, entity_title_prefix = entity_features(item, entities)
         primary = primary_source_score(item)
+        authority = authority_feature(item, query)
+        official_ir = official_ir_score(item, query)
+        aggregator = aggregator_score(item)
+        version_match, version_conflict, future, lts_match = date_match_features(item, query)
         update = update_score(item)
         listicle = listicle_score(item)
         empirical = empirical_score(item, listicle)
@@ -574,11 +860,19 @@ def rank_candidates(items, query, role, max_age):
             "entity_host": entity_host,
             "entity_title_prefix": entity_title_prefix,
             "primary_source": primary,
+            "authority": authority,
+            "official_ir": official_ir,
+            "aggregator": aggregator,
+            "version_match": version_match,
+            "version_conflict": version_conflict,
+            "future": future,
+            "lts_match": lts_match,
             "update": update,
             "empirical": empirical,
             "listicle": listicle,
             "role": role_match,
             "recency": recency,
+            "entity_coverage": coverage,
         }
         score = sum(weights[name] * value for name, value in features.items())
         if is_spam:
@@ -625,7 +919,29 @@ def rank_candidates(items, query, role, max_age):
     return selected
 
 
-def format_results(scored, limit=10):
+def _why_excerpt(item, query, limit=90):
+    text = " ".join(str(item.get("snippet") or item.get("title") or "").split())
+    if not text or is_injection(text):
+        return ""
+    if len(text) <= limit:
+        return text
+    raw_terms = [word for word in re.findall(r"[A-Za-z0-9]+", query.lower()) if len(word) >= 3]
+    low = text.lower()
+    position = -1
+    for term in raw_terms:
+        position = low.find(term)
+        if position >= 0:
+            break
+    start = 0 if position < 0 else max(0, position - 30)
+    excerpt = text[start:start + limit].strip()
+    if start > 0:
+        excerpt = "…" + excerpt
+    if start + limit < len(text):
+        excerpt = excerpt + "…"
+    return excerpt
+
+
+def format_results(scored, limit=10, query=""):
     results = []
     for item in scored[:limit]:
         features = item["features"]
@@ -634,6 +950,20 @@ def format_results(scored, limit=10):
             signals.append("exact ID/number")
         elif features["exact_id"] > 0:
             signals.append("partial ID/number")
+        if features["authority"] >= 1:
+            signals.append("official domain")
+        if features["official_ir"] >= 1:
+            signals.append("official company source")
+        if features["aggregator"] >= 1:
+            signals.append("secondary document")
+        if features["version_match"] >= 1:
+            signals.append("version/date match")
+        if features["version_conflict"] >= 1:
+            signals.append("version/date mismatch")
+        if features["future"] >= 1:
+            signals.append("future release")
+        if features["lts_match"] >= 1:
+            signals.append("LTS release")
         if features["primary_source"] >= 1:
             signals.append("primary source")
         if features["entity_host"] >= 0.5 or features["entity_title_prefix"] >= 1:
@@ -655,6 +985,13 @@ def format_results(scored, limit=10):
         date_note = f"dated {item['date']}{age_note}" if item["date"] else "no date found"
         plural = "" if item["hits"] == 1 else "s"
         why = f"Matches {item['hits']} query term{plural}; {', '.join(signals)}; {date_note}; {label}; trust {item['trust']}."
+        excerpt = _why_excerpt(item, query)
+        if excerpt:
+            available = 300 - len(why) - len(' Excerpt: ""')
+            if available >= 20:
+                if len(excerpt) > available:
+                    excerpt = excerpt[: available - 1].rstrip() + "…"
+                why = why + f' Excerpt: "{excerpt}"'
         results.append({
             "url": item["url"],
             "title": item["title"],
@@ -666,7 +1003,7 @@ def format_results(scored, limit=10):
 
 
 def rank_source_results(items, query, role=None, max_age=None):
-    return format_results(rank_candidates(items, query, role, max_age))
+    return format_results(rank_candidates(items, query, role, max_age), query=query)
 
 
 async def find_source_results(search_url, query, role, max_age):
@@ -691,4 +1028,4 @@ async def find_source_results(search_url, query, role, max_age):
             scored = rank_candidates(collected, query, role, max_age)
             if any(not item["spam"] for item in scored):
                 break
-    return format_results(scored)
+    return format_results(scored, query=query)

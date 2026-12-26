@@ -1,17 +1,24 @@
 import hashlib
 import json
 import re
+from html import escape
 from http.cookies import SimpleCookie
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from cachetools import LRUCache
 
-from .config import MAX_PAGE_BYTES, EngineError
-from .extract import inspect_page, needs_login, soup_of
+from .config import MAX_PAGE_BYTES, MAX_PDF_BYTES, EngineError
+from .exa import exa_contents
+from .extract import inspect_page, inspect_pdf, needs_login, soup_of
 
 cache = LRUCache(maxsize=100)
 USER_AGENT = "flame-agent-search/0.1"
+HEADERS = {
+    "user-agent": USER_AGENT,
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": "en-US,en;q=0.9",
+}
 
 
 def origin_of(url):
@@ -23,9 +30,9 @@ def make_client(url=None, account=None):
     client = httpx.AsyncClient(
         follow_redirects=True,
         max_redirects=5,
-        timeout=8.0,
+        timeout=10.0,
         trust_env=False,
-        headers={"user-agent": USER_AGENT},
+        headers=HEADERS,
     )
     cookie = account.get("cookie") if isinstance(account, dict) else None
     if url and isinstance(cookie, str):
@@ -40,7 +47,19 @@ def make_client(url=None, account=None):
     return client
 
 
-async def read_limited(response, max_bytes=MAX_PAGE_BYTES):
+def decode_bytes(raw, content_type=""):
+    match = re.search(r"charset=([\w-]+)", content_type or "", re.I)
+    for encoding in (match.group(1) if match else None, "utf-8"):
+        if not encoding:
+            continue
+        try:
+            return raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    return raw.decode("utf-8", "replace")
+
+
+async def read_limited_bytes(response, max_bytes=MAX_PAGE_BYTES):
     buffer = bytearray()
     truncated = False
     async for chunk in response.aiter_bytes():
@@ -49,7 +68,12 @@ async def read_limited(response, max_bytes=MAX_PAGE_BYTES):
             truncated = True
             break
         buffer.extend(chunk)
-    return bytes(buffer).decode("utf-8", "replace"), truncated
+    return bytes(buffer), truncated
+
+
+async def read_limited(response, max_bytes=MAX_PAGE_BYTES):
+    raw, truncated = await read_limited_bytes(response, max_bytes)
+    return decode_bytes(raw, response.headers.get("content-type", "")), truncated
 
 
 async def fetch_text(client, url, max_bytes=MAX_PAGE_BYTES):
@@ -57,6 +81,35 @@ async def fetch_text(client, url, max_bytes=MAX_PAGE_BYTES):
         async with client.stream("GET", url) as response:
             text, truncated = await read_limited(response, max_bytes)
             return response.status_code, text, truncated
+    except httpx.TooManyRedirects as error:
+        raise EngineError("blocked", "Too many redirects.") from error
+    except (httpx.HTTPError, ValueError) as error:
+        raise EngineError("blocked", "Could not fetch the page.") from error
+
+
+def _looks_pdf(url, content_type, raw):
+    kind = (content_type or "").lower()
+    if "html" in kind:
+        return False
+    if raw[:1024].lstrip().startswith(b"%PDF-"):
+        return True
+    if "pdf" in kind:
+        return True
+    if urlsplit(url).path.lower().endswith(".pdf") and not raw.lstrip().startswith(b"<"):
+        return True
+    return False
+
+
+async def fetch_document(client, url):
+    try:
+        async with client.stream("GET", url) as response:
+            content_type = response.headers.get("content-type", "")
+            pdf_hint = "pdf" in content_type.lower() or urlsplit(url).path.lower().endswith(".pdf")
+            limit = MAX_PDF_BYTES if pdf_hint else MAX_PAGE_BYTES
+            raw, truncated = await read_limited_bytes(response, limit)
+            if _looks_pdf(url, content_type, raw):
+                return response.status_code, "pdf", raw, truncated
+            return response.status_code, "html", decode_bytes(raw, content_type), truncated
     except httpx.TooManyRedirects as error:
         raise EngineError("blocked", "Too many redirects.") from error
     except (httpx.HTTPError, ValueError) as error:
@@ -72,7 +125,9 @@ async def login(client, page_url, account):
         status, text, _ = await fetch_text(client, login_url)
         if not (200 <= status < 300):
             return
-        form = soup_of(text).find("form")
+        forms = soup_of(text).find_all("form")
+        password_input = lambda form: form.find("input", attrs={"type": re.compile(r"^password$", re.I)})
+        form = next((item for item in forms if password_input(item)), None) or (forms[0] if forms else None)
         if not form:
             return
         action = form.get("action") or urlsplit(login_url).path
@@ -80,6 +135,7 @@ async def login(client, page_url, account):
         if origin_of(post_url) != page_origin:
             return
         fields = {}
+        text_fields = []
         has_username = False
         has_password = False
         for input_tag in form.find_all("input"):
@@ -87,20 +143,27 @@ async def login(client, page_url, account):
             if not name:
                 continue
             input_type = (input_tag.get("type") or "text").lower()
-            if input_type == "password":
+            if input_type == "hidden":
+                fields[name] = input_tag.get("value") or ""
+            elif input_type == "password":
                 fields[name] = account.get("password") or ""
                 has_password = True
-            elif re.search(r"user|email|login", name, re.I) or input_type == "email":
-                fields[name] = account.get("username") or ""
-                has_username = True
-            elif input_type == "hidden":
-                fields[name] = input_tag.get("value") or ""
-        if not has_username and account.get("username"):
-            fields["username"] = account["username"]
+            elif input_type in ("checkbox", "radio", "submit", "button", "file", "image"):
+                continue
+            else:
+                text_fields.append(name)
+                if re.search(r"user|email|login|name", name, re.I) or input_type == "email":
+                    fields[name] = account.get("username") or ""
+                    has_username = True
+        if text_fields and not has_username:
+            fields[text_fields[0]] = account.get("username") or ""
         if not has_password and account.get("password"):
             fields["password"] = account["password"]
-        async with client.stream("POST", post_url, data=fields) as response:
+        headers = {"referer": login_url, "origin": page_origin}
+        async with client.stream("POST", post_url, data=fields, headers=headers) as response:
             await read_limited(response)
+            if not (200 <= response.status_code < 400):
+                return
     except Exception:
         return
 
@@ -123,17 +186,19 @@ async def fetch_page(url, account):
         raise EngineError("unsupported", "Only HTTP(S) URLs are supported.")
     account = account if isinstance(account, dict) else {}
     async with make_client(url, account) as client:
-        status, text, truncated = await fetch_text(client, url)
+        status, kind, payload, truncated = await fetch_document(client, url)
         page_error(status)
-        if (account.get("username") or account.get("password")) and needs_login(text):
+        if kind == "html" and (account.get("username") or account.get("password")) and needs_login(payload):
             await login(client, url, account)
-            try:
-                retry_status, retry_text, retry_truncated = await fetch_text(client, url)
-                if 200 <= retry_status < 300:
-                    text, truncated = retry_text, retry_truncated
-            except EngineError:
-                pass
-        return text, truncated
+            for _ in range(2):
+                try:
+                    retry_status, retry_kind, retry_payload, retry_truncated = await fetch_document(client, url)
+                except EngineError:
+                    break
+                if 200 <= retry_status < 300 and (retry_kind != "html" or not needs_login(retry_payload)):
+                    kind, payload, truncated = retry_kind, retry_payload, retry_truncated
+                    break
+        return kind, payload, truncated
 
 
 def cache_key(url, account):
@@ -143,11 +208,78 @@ def cache_key(url, account):
     return f"{url}#{digest}"
 
 
+def _markdown_cells(line):
+    text = line.strip()
+    if "|" not in text:
+        return None
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in text.split("|")]
+
+
+def _markdown_separator(line):
+    cells = _markdown_cells(line)
+    return bool(cells) and all(re.fullmatch(r":?-{1,}:?", cell) for cell in cells)
+
+
+def markdown_html(markdown):
+    raw_lines = markdown.splitlines()
+    lines = []
+    index = 0
+    while index < len(raw_lines):
+        text = raw_lines[index].strip()
+        if not text:
+            index += 1
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)", text)
+        if heading:
+            level = len(heading.group(1))
+            lines.append(f"<h{level}>{escape(heading.group(2))}</h{level}>")
+            index += 1
+            continue
+        if (
+            _markdown_cells(text) is not None
+            and index + 1 < len(raw_lines)
+            and _markdown_separator(raw_lines[index + 1])
+        ):
+            headers = _markdown_cells(text) or []
+            index += 2
+            rows = []
+            while index < len(raw_lines):
+                cells = _markdown_cells(raw_lines[index])
+                if cells is None or not raw_lines[index].strip():
+                    break
+                rows.append(cells)
+                index += 1
+            parts = ["<table><thead><tr>"]
+            parts.extend(f"<th>{escape(cell)}</th>" for cell in headers)
+            parts.append("</tr></thead><tbody>")
+            for row in rows:
+                cells = (row + [""] * len(headers))[: len(headers)]
+                parts.append("<tr>" + "".join(f"<td>{escape(cell)}</td>" for cell in cells) + "</tr>")
+            parts.append("</tbody></table>")
+            lines.append("".join(parts))
+            continue
+        lines.append(f"<p>{escape(text)}</p>")
+        index += 1
+    return "<main>" + "".join(lines) + "</main>"
+
+
 async def get_page(url, account):
     key = cache_key(url, account)
     if key in cache:
         return cache[key]
-    text, truncated = await fetch_page(url, account)
-    page = inspect_page(text, truncated)
+    try:
+        kind, payload, truncated = await fetch_page(url, account)
+    except EngineError as error:
+        if error.code != "blocked":
+            raise
+        markdown = await exa_contents(url)
+        if not markdown:
+            raise
+        kind, payload, truncated = "html", markdown_html(markdown), False
+    page = inspect_pdf(payload, truncated) if kind == "pdf" else inspect_page(payload, truncated)
     cache[key] = page
     return page
