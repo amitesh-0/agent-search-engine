@@ -2,7 +2,8 @@ import sys
 
 from .config import ORIGIN
 from .models import FindBody
-from .search import find_source_results
+from .produck import produck_search
+from .search import find_source_results, query_variants, rank_source_results
 from .text import age_days, normalize_term, words
 
 # shortcut: local fixture index only; source.search_url is handled above it
@@ -24,6 +25,15 @@ index = [
 ]
 
 
+async def find_web_results(query, role, max_age):
+    for variant in query_variants(query, role)[:2]:
+        items = await produck_search(variant)
+        results = rank_source_results(items, query, role, max_age)
+        if results:
+            return results
+    return []
+
+
 async def run_find(body: FindBody):
     query, role = body.query, body.role
     max_age = body.freshness.max_age_days if body.freshness else None
@@ -34,6 +44,14 @@ async def run_find(body: FindBody):
         except Exception as error:
             print(f"search source failed: {error}", file=sys.stderr)
         return {"results": source_results}
+
+    web_results = []
+    try:
+        web_results = await find_web_results(query, role, max_age)
+    except Exception as error:
+        print(f"produck search failed: {error}", file=sys.stderr)
+    if web_results:
+        return {"results": web_results}
 
     query_terms = {normalize_term(word) for word in words(query)}
     results = []

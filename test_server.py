@@ -34,6 +34,14 @@ class MockHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_json(self, status, body):
+        data = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/search":
@@ -66,10 +74,22 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        length = int(self.headers.get("Content-Length", "0"))
+        if path == "/connections/run":
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            query = payload.get("arguments", {}).get("query", "")
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            organic = [] if "pine harbor" in query.lower() else [{
+                "link": f"{MOCK_ORIGIN}/article",
+                "title": "Register of ordinances: deposits",
+                "snippet": "Brindle County register: furnished flat deposit maximum.",
+                "date": today,
+            }]
+            self.send_json(200, {"isError": False, "text": json.dumps({"organic_results": organic})})
+            return
         if path != "/login":
             self.send_html(404, "not found")
             return
-        length = int(self.headers.get("Content-Length", "0"))
         form = parse_qs(self.rfile.read(length).decode("utf-8"))
         if form.get("username") == ["test"] and form.get("password") == ["secret"]:
             self.send_html(302, "", {"Location": "/private", "Set-Cookie": "session=ok; Path=/; HttpOnly"})
@@ -88,8 +108,10 @@ def mock_server():
 
 
 @pytest.fixture(scope="module")
-def engine(mock_server):
-    env = {**os.environ, "PORT": str(PORT)}
+def engine(mock_server, tmp_path_factory):
+    config = tmp_path_factory.mktemp("produck") / "config.json"
+    config.write_text(json.dumps({"port": MOCK_PORT, "hookToken": "test-token"}), encoding="utf-8")
+    env = {**os.environ, "PORT": str(PORT), "PRODUCK_CONFIG": str(config)}
     process = subprocess.Popen(
         [sys.executable, "server.py"],
         cwd=BASE_DIR,
@@ -200,6 +222,18 @@ def test_agent_search_contract(engine):
     status, replies = call("/open", {"url": f"{MOCK_ORIGIN}/private", "slice_id": "replies", "account": account})
     assert status == 200
     assert "pump switch" in replies["content"]
+
+
+def test_no_source_uses_produck_search(engine):
+    query = "Brindle County maximum deposit furnished flat"
+    status, found = call("/find", {"query": query, "role": None, "freshness": None})
+    assert status == 200
+    assert found["results"][0]["url"] == f"{MOCK_ORIGIN}/article"
+    assert all(len(item["why"]) <= 300 for item in found["results"])
+
+    status, fresh = call("/find", {"query": query, "role": None, "freshness": {"max_age_days": 30}})
+    assert status == 200
+    assert [item["url"] for item in fresh["results"]] == [f"{MOCK_ORIGIN}/article"]
 
 
 def test_invalid_find_inputs(engine):
