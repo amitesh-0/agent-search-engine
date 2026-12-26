@@ -1,0 +1,694 @@
+import json
+import math
+import re
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
+
+import httpx
+from cachetools import LRUCache
+
+from .config import EngineError
+from .extract import soup_of, visible_text
+from .fetch import fetch_text, make_client
+from .text import STOP_WORDS, age_days, normalize_term, words
+
+search_cache = LRUCache(maxsize=50)
+
+ID_RE = re.compile(r"\b[A-Za-z]{1,6}[-_]?\d{2,}\b|\b\d{1,3}(?:,\d{3})+\b")
+WORD_RE = re.compile(r"[A-Za-z0-9]+(?:[,_-][A-Za-z0-9]+)*")
+FRAMING_RE = re.compile(r"^\s*(?:what\s+(?:is|are)|which|find(?:\s+me)?|tell\s+me\s+about|give\s+me|show\s+me)\s+", re.I)
+TEST_FRAMING_RE = re.compile(r",?\s*\bbased\s+on\s+a\s+real\s+test\b.*$", re.I)
+LEADING_ARTICLE_RE = re.compile(r"^(?:a|an|the)\s+", re.I)
+PASSAGE_TITLE_RE = re.compile(r"^Passage\b", re.I)
+TEMPLATE_TITLE_RE = re.compile(r"^(?:Chunk|Snippet|Result|Item)\s+[\d#:._-]+", re.I)
+PRIMARY_RE = re.compile(r"\b(register|statute|ordinance|notice|gazette|gov|policy|documentation|docs|release notes|changelog|spec|specification|regulation|official|recall|bulletin)\b", re.I)
+UPDATE_RE = re.compile(r"\b(update|updated|supersedes|replaces|amended|corrected|revoked|v2)\b", re.I)
+LISTICLE_RE = re.compile(r"\b(best|top\s*\d+|top|buyers?\s+guide|guide|guidance|weekly|reviews?|compared|ranked|pros\s+and\s+cons|advisor|radar|picks|digest)\b", re.I)
+AFFILIATE_HOST_RE = re.compile(r"(?:^|[-.])(?:guide|guidance|reviews?|best|tips|advisor|radar|picks)(?:[-.]|$)", re.I)
+EMP_VERB_RE = re.compile(r"\b(benchmarked?|measured|tested|i\s+ran|we\s+ran|experiment(?:ed)?|p9[59]|throughput|latency|req/s|jobs?/day|ops/sec)\b", re.I)
+EMP_UNIT_RE = re.compile(r"\b\d[\d,.]*\s*(?:ms|s|sec(?:onds?)?|req/s|jobs?/day|ops/sec|%|x|mb|gb)\b|\bp9[59]\b", re.I)
+FIRST_PERSON_RE = re.compile(r"\b(i|we)\s+(ran|tested|measured|benchmarked|tried)\b", re.I)
+ROLE_EXPANSIONS = (
+    (re.compile(r"\b(disaster|relief|emergency|crisis|humanitarian|rescue)\b", re.I), "crisis management emergency teams temporary foodservice"),
+    (re.compile(r"\b(festival|event|concert|open[- ]air|planner|organizer)\b", re.I), "open-air festivals events crowds"),
+    (re.compile(r"\b(community|course|training|workshop|class|official|school)\b", re.I), "community development culinary training"),
+    (re.compile(r"\b(health|inspect\w*|regulat\w*|permit|compliance|safety)\b", re.I), "health requirements regulation inspection"),
+)
+
+DEFAULT_WEIGHTS = {
+    "bm25": 1.0,
+    "exact_id": 2.5,
+    "phrase_title": 1.2,
+    "phrase_snippet": 0.6,
+    "entity_host": 1.5,
+    "entity_title_prefix": 0.8,
+    "primary_source": 1.0,
+    "update": 0.8,
+    "empirical": 0.5,
+    "listicle": -1.5,
+    "role": 0.4,
+    "recency": 1.0,
+}
+INTENT_WEIGHTS = {
+    "recall_notice": {
+        "exact_id": 3.5,
+        "entity_host": 2.5,
+        "entity_title_prefix": 1.2,
+        "primary_source": 2.0,
+        "update": 1.6,
+    },
+    "official_rule": {
+        "phrase_title": 1.5,
+        "phrase_snippet": 0.8,
+        "entity_host": 2.5,
+        "entity_title_prefix": 1.2,
+        "primary_source": 2.0,
+        "update": 1.6,
+        "listicle": -2.0,
+    },
+    "empirical_test": {
+        "empirical": 2.2,
+        "listicle": -2.5,
+        "primary_source": 0.0,
+    },
+    "definition_role": {
+        "listicle": 0.0,
+        "role": 1.5,
+    },
+}
+
+
+def clean_query(query):
+    text = re.sub(r"\s+", " ", str(query)).strip()
+    text = TEST_FRAMING_RE.sub("", text)
+    text = FRAMING_RE.sub("", text)
+    text = LEADING_ARTICLE_RE.sub("", text.strip(" ?"))
+    return text.strip() or str(query).strip()
+
+
+def core_query(query):
+    tokens = [token for token in WORD_RE.findall(clean_query(query)) if token.lower() not in STOP_WORDS]
+    return " ".join(tokens) or clean_query(query)
+
+
+def entity_phrases(query):
+    text = clean_query(query)
+    phrases = []
+    for match in re.finditer(r"\b[A-Z][A-Za-z0-9-]*(?:\s+[A-Z][A-Za-z0-9-]*)*\b", text):
+        phrase = match.group(0).strip()
+        first = phrase.split()[0].lower()
+        if first in STOP_WORDS or first in {"what", "which", "find", "tell", "show", "give"}:
+            parts = phrase.split()
+            phrase = " ".join(parts[1:]) if len(parts) > 1 else ""
+        if phrase and phrase not in phrases:
+            phrases.append(phrase)
+    return phrases
+
+
+def role_expansion(role):
+    if not role:
+        return ""
+    terms = []
+    for pattern, expansion in ROLE_EXPANSIONS:
+        if pattern.search(role):
+            for term in expansion.split():
+                if term not in terms:
+                    terms.append(term)
+    return " ".join(terms)
+
+
+def query_variants(query, role=None):
+    cleaned = clean_query(query)
+    core = core_query(cleaned)
+    entities = entity_phrases(query)
+    if entities:
+        broad = " ".join(entities)
+    else:
+        content = [token for token in WORD_RE.findall(cleaned) if token.lower() not in STOP_WORDS and not ID_RE.fullmatch(token)]
+        broad = " ".join(content[:2]) if content else cleaned
+    values = [cleaned, core, broad]
+    if role:
+        values.insert(0, f"{cleaned} {role_expansion(role) or role}")
+    variants = []
+    for value in values:
+        value = re.sub(r"\s+", " ", value).strip()
+        if value and value.lower() not in {item.lower() for item in variants}:
+            variants.append(value)
+    return variants
+
+
+def detect_intent(query, role=None):
+    text = query.lower()
+    if re.search(r"\b(recall|notice|alert|safety|withdraw|supersedes?|lots?|lot\s+code)\b", text):
+        return "recall_notice"
+    if re.search(r"\b(register|ordinance|statute|regulation|law|legal|section|act|deposit|limit|rule|policy|county)\b", text):
+        return "official_rule"
+    if re.search(r"\b(based\s+on\s+a\s+real\s+test|real\s+test|benchmark|measured|tested|experiment)\b", text) or re.search(r"\bwhich\b.*\b(best|queue|tool|library|database|server)\b", text):
+        return "empirical_test"
+    if re.match(r"^(what\s+is|what\s+are|define|explain)\b", text.strip()):
+        return "definition_role"
+    return "general"
+
+
+def weights_for(intent, max_age):
+    weights = dict(DEFAULT_WEIGHTS)
+    weights.update(INTENT_WEIGHTS.get(intent, {}))
+    if max_age is not None:
+        weights["recency"] = 1.5
+    return weights
+
+
+def canonical_url(url):
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return url
+    query = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        low = key.lower()
+        if low.startswith("utm_") or low in ("ref", "gclid", "fbclid"):
+            continue
+        if low in ("url", "u", "target") and value.startswith(("http://", "https://")):
+            return canonical_url(value)
+        query.append((key, value))
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(sorted(query)), ""))
+
+
+def _valid_url(base_url, href):
+    try:
+        url = canonical_url(urljoin(base_url, href))
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return None
+        return url
+    except Exception:
+        return None
+
+
+def _date_from(node):
+    time_tag = node.find("time", attrs={"datetime": True})
+    if not time_tag:
+        return None
+    match = re.match(r"^\d{4}-\d{2}-\d{2}", time_tag.get("datetime") or "")
+    return match.group(0) if match else None
+
+
+def _result_from_node(node, base_url):
+    link = node.find("a", href=True)
+    if not link or link.find_parent(["nav", "header", "footer"]):
+        return None
+    href = (link.get("href") or "").strip()
+    if not href or href.startswith(("#", "javascript:", "mailto:")):
+        return None
+    url = _valid_url(base_url, href)
+    if not url:
+        return None
+    title = visible_text(link)
+    if not title:
+        return None
+    paragraph = node.find("p")
+    snippet = visible_text(paragraph) if paragraph else ""
+    if not snippet:
+        snippet = visible_text(node).replace(title, "", 1).strip()
+    return {"url": url, "title": title, "date": _date_from(node), "snippet": snippet[:600]}
+
+
+def _parse_semantic(soup, base_url):
+    results = []
+    seen = set()
+    for node in soup.select("main ol > li, ol > li, article, [role='listitem']"):
+        item = _result_from_node(node, base_url)
+        if item and item["url"] not in seen:
+            seen.add(item["url"])
+            results.append(item)
+    return results
+
+
+def _parse_links(soup, base_url):
+    results = []
+    seen = set()
+    root = soup.find("main") or soup.body or soup
+    for link in root.find_all("a", href=True):
+        if link.find_parent(["nav", "header", "footer"]):
+            continue
+        href = (link.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        url = _valid_url(base_url, href)
+        if not url or url in seen:
+            continue
+        title = visible_text(link)
+        if len(title.split()) < 2 and urlsplit(url).path.count("/") < 2:
+            continue
+        parent = link.parent or link
+        snippet = visible_text(parent).replace(title, "", 1).strip()
+        results.append({"url": url, "title": title, "date": _date_from(parent), "snippet": snippet[:600]})
+        seen.add(url)
+    return results
+
+
+def _collect_json_results(node, base_url, results, seen):
+    if isinstance(node, dict):
+        url = node.get("url") or node.get("href") or node.get("link")
+        title = node.get("name") or node.get("title") or node.get("headline")
+        if isinstance(url, str) and isinstance(title, str):
+            resolved = _valid_url(base_url, url)
+            if resolved and resolved not in seen:
+                seen.add(resolved)
+                results.append({
+                    "url": resolved,
+                    "title": title,
+                    "date": None,
+                    "snippet": str(node.get("description") or node.get("snippet") or "")[:600],
+                })
+        for value in node.values():
+            _collect_json_results(value, base_url, results, seen)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_json_results(item, base_url, results, seen)
+
+
+def _parse_embedded_json(html, base_url):
+    results = []
+    seen = set()
+    for script in soup_of(html).find_all("script"):
+        raw = script.string or script.get_text() or ""
+        kind = (script.get("type") or "").lower()
+        if not raw.strip() or ("json" not in kind and script.get("id") != "__NEXT_DATA__"):
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        _collect_json_results(data, base_url, results, seen)
+    return results
+
+
+def parse_search_results(html, base_url):
+    soup = soup_of(html)
+    results = _parse_semantic(soup, base_url)
+    if not results:
+        results = _parse_links(soup, base_url)
+    if not results:
+        results = _parse_embedded_json(html, base_url)
+    return results
+
+
+def query_url(search_url, query):
+    return str(httpx.URL(search_url).copy_merge_params({"q": query}))
+
+
+async def search_source(search_url, query):
+    try:
+        key = query_url(search_url, query)
+        url = httpx.URL(key)
+        if url.scheme not in ("http", "https") or not url.host:
+            return []
+    except Exception:
+        return []
+    if key in search_cache:
+        return search_cache[key]
+    try:
+        async with make_client() as client:
+            status, text, _ = await fetch_text(client, key, max_bytes=256 * 1024)
+    except EngineError:
+        return []
+    if not (200 <= status < 300):
+        return []
+    results = parse_search_results(text, key)
+    search_cache[key] = results
+    return results
+
+
+def _stem_set(text):
+    return {normalize_term(word) for word in words(text)}
+
+
+def _id_pattern(token):
+    parts = re.split(r"([-_\s]+)", token)
+    pattern = "".join(re.escape(part) if index % 2 == 0 else r"[-_\s]*" for index, part in enumerate(parts))
+    return re.compile(rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])", re.I)
+
+
+def query_phrases(query):
+    cleaned = clean_query(query)
+    phrases = []
+
+    def add(value):
+        value = re.sub(r"\s+", " ", value).strip(" ?").lower()
+        if len(value) >= 4 and value not in phrases:
+            phrases.append(value)
+
+    add(cleaned)
+    for entity in entity_phrases(query):
+        add(entity)
+    tokens = [token for token in WORD_RE.findall(cleaned) if token.lower() not in STOP_WORDS]
+    for index in range(len(tokens) - 1):
+        add(f"{tokens[index]} {tokens[index + 1]}")
+    return phrases
+
+
+def entity_features(item, entities):
+    if not entities:
+        return 0.0, 0.0
+    host = re.sub(r"[^a-z0-9]", "", (urlsplit(item["url"]).hostname or "").lower())
+    entity_words = []
+    for entity in entities:
+        for word in words(entity):
+            if word not in entity_words:
+                entity_words.append(word)
+    host_hits = sum(1 for word in entity_words if len(word) >= 3 and word in host)
+    host_score = host_hits / max(len(entity_words), 1)
+    title = (item.get("title") or "").strip().lower()
+    prefix = 1.0 if any(title.startswith(entity.lower()) or (entity.split() and title.startswith(entity.split()[0].lower())) for entity in entities) else 0.0
+    return host_score, prefix
+
+
+def primary_source_score(item):
+    parts = urlsplit(item["url"])
+    hay = f"{parts.hostname or ''} {unquote(parts.path)} {item.get('title') or ''}"
+    return 1.0 if PRIMARY_RE.search(hay) else 0.0
+
+
+def update_score(item):
+    return 1.0 if UPDATE_RE.search(item.get("title") or "") else 0.0
+
+
+def listicle_score(item):
+    title = item.get("title") or ""
+    host = (urlsplit(item["url"]).hostname or "").lower()
+    return 1.0 if LISTICLE_RE.search(title) or AFFILIATE_HOST_RE.search(host) else 0.0
+
+
+def empirical_score(item, listicle):
+    hay = f"{item.get('title', '')} {item.get('snippet', '')}"
+    if not EMP_VERB_RE.search(hay):
+        return 0.0
+    if EMP_UNIT_RE.search(hay):
+        return 1.0
+    if FIRST_PERSON_RE.search(hay) and not listicle:
+        return 1.0
+    return 0.0
+
+
+def role_score(item, role_terms):
+    if not role_terms:
+        return 0.0
+    parts = urlsplit(item["url"])
+    text_terms = _stem_set(f"{item.get('title', '')} {item.get('snippet', '')} {unquote(parts.path)}")
+    return sum(1 for term in role_terms if term in text_terms) / len(role_terms)
+
+
+def recency_score(age):
+    if age is None:
+        return 0.0
+    return max(-0.8, min(0.8, 0.8 - 0.4 * math.log1p(max(age, 0) / 30.0)))
+
+
+def spam_score(item, duplicate_snippets=None):
+    host = (urlsplit(item["url"]).hostname or "").lower()
+    title = item.get("title") or ""
+    score = 0.0
+    if host.startswith("iir-"):
+        score += 0.75
+    if PASSAGE_TITLE_RE.match(title):
+        score += 0.75
+    elif TEMPLATE_TITLE_RE.match(title):
+        score += 3.0
+    if duplicate_snippets:
+        key = " ".join(words(item.get("snippet") or ""))
+        if len(key) >= 20 and duplicate_snippets.get(key, 0) > 1:
+            score += 1.5
+    return score
+
+
+def bm25f_scores(items, query):
+    query_terms = list(dict.fromkeys(normalize_term(word) for word in words(query)))
+    if not items or not query_terms:
+        return [0.0] * len(items)
+    docs = []
+    for item in items:
+        parts = urlsplit(item["url"])
+        path = unquote(parts.path)
+        host = parts.hostname or ""
+        title_terms = [normalize_term(word) for word in words(item.get("title") or "")]
+        path_terms = [normalize_term(word) for word in words(f"{host} {path}")]
+        snippet_terms = [normalize_term(word) for word in words(item.get("snippet") or "")]
+        docs.append((title_terms, path_terms, snippet_terms))
+    total = len(docs)
+    avgdl = sum(3 * len(title) + 2 * len(path) + len(snippet) for title, path, snippet in docs) / max(total, 1) or 1.0
+    k1, b = 1.5, 0.75
+    doc_freq = {}
+    for term in query_terms:
+        doc_freq[term] = sum(1 for title, path, snippet in docs if term in title or term in path or term in snippet)
+    raw = []
+    for title, path, snippet in docs:
+        dl = 3 * len(title) + 2 * len(path) + len(snippet)
+        score = 0.0
+        for term in query_terms:
+            tf = 3 * title.count(term) + 2 * path.count(term) + snippet.count(term)
+            if not tf:
+                continue
+            norm = 1 - b + b * dl / avgdl
+            if total < 5:
+                score += tf / (tf + k1 * norm)
+            else:
+                idf = math.log(1 + (total - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5))
+                score += idf * tf * (k1 + 1) / (tf + k1 * norm)
+        raw.append(score)
+    high = max(raw) if raw else 0.0
+    return [4.0 * value / high if high else 0.0 for value in raw]
+
+
+def _trust_from_features(features, spam):
+    value = (
+        0.45
+        + 0.25 * features["primary_source"]
+        + 0.12 * features["entity_host"]
+        + 0.08 * features["update"]
+        + 0.10 * features["empirical"]
+        - 0.20 * features["listicle"]
+        - (0.25 if spam else 0.0)
+    )
+    return round(min(0.95, max(0.05, value)) * 100) / 100
+
+
+def _snippet_grams(snippet):
+    tokens = words(snippet)
+    if len(tokens) < 3:
+        return set()
+    return {tuple(tokens[index:index + 3]) for index in range(len(tokens) - 2)}
+
+
+def _jaccard(first, second):
+    return len(first & second) / len(first | second) if first and second else 0.0
+
+
+def rank_candidates(items, query, role, max_age):
+    unique = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        url = canonical_url(str(raw.get("url") or ""))
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                continue
+        except Exception:
+            continue
+        title = str(raw.get("title") or "").strip()
+        snippet = str(raw.get("snippet") or "").strip()
+        if not title:
+            continue
+        item = {"url": url, "title": title, "date": raw.get("date"), "snippet": snippet}
+        previous = unique.get(url)
+        if previous is None:
+            unique[url] = item
+        elif len(snippet) > len(previous["snippet"]):
+            previous["snippet"] = snippet
+            previous["date"] = previous["date"] or item["date"]
+
+    candidates = []
+    for item in unique.values():
+        age = age_days(item.get("date"))
+        if max_age is not None and age is not None and age > max_age:
+            continue
+        item["age"] = age
+        candidates.append(item)
+    if not candidates:
+        return []
+
+    query_terms = {normalize_term(word) for word in words(query)}
+    role_terms = {normalize_term(word) for word in words(role_expansion(role) or role or "")}
+    exact_ids = list(dict.fromkeys(match.group(0) for match in ID_RE.finditer(query)))
+    phrases = query_phrases(query)
+    entities = entity_phrases(query)
+    intent = detect_intent(query, role)
+    weights = weights_for(intent, max_age)
+    bm25_values = bm25f_scores(candidates, query)
+
+    snippet_counts = {}
+    for item in candidates:
+        key = " ".join(words(item["snippet"]))
+        if len(key) >= 20:
+            snippet_counts[key] = snippet_counts.get(key, 0) + 1
+
+    scored = []
+    for item, bm25 in zip(candidates, bm25_values):
+        title = item["title"]
+        snippet = item["snippet"]
+        parts = urlsplit(item["url"])
+        path = unquote(parts.path)
+        host = (parts.hostname or "").lower()
+        title_terms = _stem_set(title)
+        body_terms = _stem_set(f"{snippet} {path} {host}")
+        hits = sum(1 for term in query_terms if term in title_terms or term in body_terms)
+        if query_terms and not hits and not exact_ids and not entities:
+            continue
+
+        hay = f"{title} {item['url']} {snippet}"
+        title_lower = title.lower()
+        snippet_lower = snippet.lower()
+        if exact_ids:
+            found = sum(1 for token in exact_ids if _id_pattern(token).search(hay))
+            exact_id = found / len(exact_ids)
+        else:
+            exact_id = 0.0
+        phrase_title = sum(1 for phrase in phrases if phrase in title_lower) / len(phrases) if phrases else 0.0
+        phrase_snippet = sum(1 for phrase in phrases if phrase in snippet_lower) / len(phrases) if phrases else 0.0
+        entity_host, entity_title_prefix = entity_features(item, entities)
+        primary = primary_source_score(item)
+        update = update_score(item)
+        listicle = listicle_score(item)
+        empirical = empirical_score(item, listicle)
+        role_match = role_score(item, role_terms)
+        recency = recency_score(item["age"])
+        spam = spam_score(item, snippet_counts)
+        is_spam = spam >= 2.0
+
+        features = {
+            "bm25": bm25,
+            "exact_id": exact_id,
+            "phrase_title": phrase_title,
+            "phrase_snippet": phrase_snippet,
+            "entity_host": entity_host,
+            "entity_title_prefix": entity_title_prefix,
+            "primary_source": primary,
+            "update": update,
+            "empirical": empirical,
+            "listicle": listicle,
+            "role": role_match,
+            "recency": recency,
+        }
+        score = sum(weights[name] * value for name, value in features.items())
+        if is_spam:
+            score -= 3.0
+        scored.append({
+            **item,
+            "hits": hits,
+            "trust": _trust_from_features(features, is_spam),
+            "score": score,
+            "features": features,
+            "spam": is_spam,
+            "spam_score": spam,
+            "intent": intent,
+        })
+
+    non_spam = [item for item in scored if not item["spam"]]
+    if len(non_spam) >= 2:
+        scored = non_spam
+    scored.sort(key=lambda item: (-item["score"], -item["trust"]))
+
+    selected = []
+    seen_snippets = []
+    for item in scored:
+        grams = _snippet_grams(item["snippet"])
+        if grams and any(_jaccard(grams, other) > 0.75 for other in seen_snippets):
+            continue
+        if grams:
+            seen_snippets.append(grams)
+        selected.append(item)
+
+    hosts = {(urlsplit(item["url"]).hostname or "").lower() for item in selected}
+    if len(hosts) > 1:
+        limited = []
+        deferred = []
+        host_counts = {}
+        for item in selected:
+            host = (urlsplit(item["url"]).hostname or "").lower()
+            if len(limited) < 5 and host_counts.get(host, 0) >= 2:
+                deferred.append(item)
+                continue
+            limited.append(item)
+            host_counts[host] = host_counts.get(host, 0) + 1
+        selected = limited + deferred
+    return selected
+
+
+def format_results(scored, limit=10):
+    results = []
+    for item in scored[:limit]:
+        features = item["features"]
+        signals = []
+        if features["exact_id"] >= 1:
+            signals.append("exact ID/number")
+        elif features["exact_id"] > 0:
+            signals.append("partial ID/number")
+        if features["primary_source"] >= 1:
+            signals.append("primary source")
+        if features["entity_host"] >= 0.5 or features["entity_title_prefix"] >= 1:
+            signals.append("entity source")
+        if features["update"] >= 1:
+            signals.append("updated/superseding")
+        if features["empirical"] >= 1:
+            signals.append("measured test")
+        if features["role"] >= 0.5:
+            signals.append("role match")
+        if features["listicle"] >= 1:
+            signals.append("listicle/affiliate")
+        if item["spam"]:
+            signals.append("spam-demoted")
+        if not signals:
+            signals.append("lexical match")
+        label = "authoritative or measured source" if item["trust"] >= 0.65 else "low-trust or secondary source" if item["trust"] <= 0.35 else "relevant source"
+        age_note = f" ({item['age']} days old)" if item["date"] and item["age"] is not None and item["age"] > 180 else ""
+        date_note = f"dated {item['date']}{age_note}" if item["date"] else "no date found"
+        plural = "" if item["hits"] == 1 else "s"
+        why = f"Matches {item['hits']} query term{plural}; {', '.join(signals)}; {date_note}; {label}; trust {item['trust']}."
+        results.append({
+            "url": item["url"],
+            "title": item["title"],
+            "date": item["date"],
+            "trust": item["trust"],
+            "why": why[:300],
+        })
+    return results
+
+
+def rank_source_results(items, query, role=None, max_age=None):
+    return format_results(rank_candidates(items, query, role, max_age))
+
+
+async def find_source_results(search_url, query, role, max_age):
+    variants = query_variants(query, role)
+    collected = []
+    seen = set()
+
+    async def add_variant(variant):
+        items = await search_source(search_url, variant)
+        for item in items:
+            key = canonical_url(item["url"])
+            if key not in seen:
+                seen.add(key)
+                collected.append(item)
+
+    for variant in variants[:2]:
+        await add_variant(variant)
+    scored = rank_candidates(collected, query, role, max_age)
+    if not any(not item["spam"] for item in scored):
+        for variant in variants[2:]:
+            await add_variant(variant)
+            scored = rank_candidates(collected, query, role, max_age)
+            if any(not item["spam"] for item in scored):
+                break
+    return format_results(scored)

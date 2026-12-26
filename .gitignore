@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# AI / agent harness artifacts
+.agents/
+.opencode/
+opencode.json
+skills-lock.json
+docs/agents/
+.playwright-mcp/
+.scratch/
+.swarm/
+.archify/
+
+# Reference materials
+tryproduck track.pdf
+YDC_hackathon_track_10222026.pdf
+hack the flame context.webp
