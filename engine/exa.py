@@ -76,37 +76,55 @@ async def exa_search(query, result_count=10, timeout=15.0):
     return items
 
 
-async def exa_contents(url, timeout=15.0):
-    cached = CONTENTS_CACHE.get(url)
+async def exa_contents_meta(url, timeout=15.0, max_age_hours=None, max_characters=16000):
+    key = f"{url}\x00{max_age_hours if max_age_hours is not None else ''}\x00{max_characters}"
+    cached = CONTENTS_CACHE.get(key)
     if cached is not None:
-        return cached
+        return dict(cached)
     api_key = os.environ.get("EXA_API_KEY", "")
     if not api_key:
         print("exa contents failed: EXA_API_KEY is missing", file=sys.stderr)
-        return ""
+        return {"text": "", "source": None}
     endpoint = os.environ.get("EXA_CONTENTS_URL") or DEFAULT_CONTENTS_URL
+    payload = {"ids": [url], "text": {"maxCharacters": max_characters}}
+    if max_age_hours is not None:
+        payload["maxAgeHours"] = max_age_hours
+        payload["livecrawlTimeout"] = 15000
     try:
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             response = await client.post(
                 endpoint,
                 headers={"x-api-key": api_key, "content-type": "application/json"},
-                json={"ids": [url], "text": {"maxCharacters": 16000}},
+                json=payload,
             )
     except Exception as error:
         print(f"exa contents failed: {type(error).__name__}", file=sys.stderr)
-        return ""
+        return {"text": "", "source": None}
     if response.status_code != 200:
         print(f"exa contents failed: HTTP {response.status_code}", file=sys.stderr)
-        return ""
+        return {"text": "", "source": None}
     try:
         data = response.json()
     except ValueError:
         print("exa contents returned invalid JSON", file=sys.stderr)
-        return ""
+        return {"text": "", "source": None}
     results = data.get("results") or []
     if not isinstance(results, list) or not results or not isinstance(results[0], dict):
-        return ""
+        return {"text": "", "source": None}
     text = str(results[0].get("text") or results[0].get("summary") or "").strip()
+    source = None
+    statuses = data.get("statuses") or []
+    if isinstance(statuses, list):
+        for status in statuses:
+            if isinstance(status, dict):
+                source = status.get("source") or status.get("status")
+                if source:
+                    break
+    result = {"text": text, "source": source}
     if text:
-        CONTENTS_CACHE[url] = text
-    return text
+        CONTENTS_CACHE[key] = dict(result)
+    return result
+
+
+async def exa_contents(url, timeout=15.0):
+    return (await exa_contents_meta(url, timeout=timeout))["text"]

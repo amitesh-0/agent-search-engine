@@ -9,8 +9,9 @@ import httpx
 from cachetools import LRUCache
 
 from .config import MAX_PAGE_BYTES, MAX_PDF_BYTES, EngineError
-from .exa import exa_contents
+from .exa import exa_contents_meta
 from .extract import inspect_page, inspect_pdf, needs_login, soup_of
+from .resolved import case_json_html
 
 cache = LRUCache(maxsize=100)
 USER_AGENT = "flame-agent-search/0.1"
@@ -188,6 +189,11 @@ async def fetch_page(url, account):
     async with make_client(url, account) as client:
         status, kind, payload, truncated = await fetch_document(client, url)
         page_error(status)
+        if kind == "html" and (urlsplit(url).hostname or "").lower().endswith("case.law"):
+            try:
+                payload = case_json_html(json.loads(payload)) or payload
+            except (ValueError, TypeError):
+                pass
         if kind == "html" and (account.get("username") or account.get("password")) and needs_login(payload):
             await login(client, url, account)
             for _ in range(2):
@@ -267,19 +273,74 @@ def markdown_html(markdown):
     return "<main>" + "".join(lines) + "</main>"
 
 
-async def get_page(url, account):
+FRESHNESS_QUERY_RE = re.compile(
+    r"\b(?:latest|newest|current|currently|today|now|as of|fresh|recent|live)\b",
+    re.I,
+)
+
+
+def _freshness_sensitive(query):
+    return bool(query and FRESHNESS_QUERY_RE.search(query))
+
+
+def _is_js_shell(page):
+    if not page.get("slices") or all(not item["content"].strip() for item in page["slices"]):
+        return True
+    return any(
+        warning.get("code") == "partial" and "JavaScript shell" in warning.get("detail", "")
+        for warning in page.get("warnings", [])
+    )
+
+
+async def _fallback_page(url, query):
+    fresh = _freshness_sensitive(query)
+    meta = await exa_contents_meta(url, max_age_hours=0 if fresh else None)
+    markdown = meta.get("text") or ""
+    if not markdown:
+        return None
+    page = inspect_page(markdown_html(markdown))
+    warnings = [
+        warning for warning in page["warnings"]
+        if not (warning.get("code") == "login_required")
+    ]
+    warnings.append({"code": "access_fallback", "detail": "Direct fetch was blocked or returned little readable content; content came from Exa's rendered-page fallback."})
+    if fresh and meta.get("source") == "cached":
+        warnings.append({"code": "stale_cache", "detail": "The fallback content came from a cache and may not reflect the latest page."})
+    page["warnings"] = warnings
+    return page
+
+
+async def get_page(url, account, query=None):
     key = cache_key(url, account)
     if key in cache:
         return cache[key]
+    fallback_reason = None
     try:
         kind, payload, truncated = await fetch_page(url, account)
     except EngineError as error:
         if error.code != "blocked":
             raise
-        markdown = await exa_contents(url)
-        if not markdown:
+        fallback_reason = "blocked"
+        page = await _fallback_page(url, query)
+        if page is None:
             raise
-        kind, payload, truncated = "html", markdown_html(markdown), False
-    page = inspect_pdf(payload, truncated) if kind == "pdf" else inspect_page(payload, truncated)
+    else:
+        if kind == "pdf":
+            page = inspect_pdf(payload, truncated)
+        else:
+            page = inspect_page(payload, truncated)
+            login_required = any(warning.get("code") == "login_required" for warning in page["warnings"])
+            credentials = isinstance(account, dict) and bool(account.get("username") or account.get("password"))
+            if _is_js_shell(page):
+                fallback_reason = "js_shell"
+            elif login_required and credentials:
+                fallback_reason = "login_required"
+            if fallback_reason:
+                fallback = await _fallback_page(url, query)
+                if fallback is not None:
+                    page = fallback
+    if fallback_reason and not any(warning.get("code") == "access_fallback" for warning in page["warnings"]):
+        # Keep the original thin/login page when Exa has nothing useful, but record that fallback was attempted.
+        page["warnings"].append({"code": "access_fallback_failed", "detail": "Exa fallback returned no usable content; showing the directly fetched page."})
     cache[key] = page
     return page

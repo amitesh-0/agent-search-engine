@@ -82,6 +82,10 @@ class MockHandler(BaseHTTPRequestHandler):
         if path == "/blocked":
             self.send_html(403, "<main><h1>Access denied</h1></main>")
             return
+        if path == "/js-shell":
+            self.send_html(200, """<html><body><div id="root"></div>
+              <script>window.__APP_DATA__ = {}</script></body></html>""")
+            return
         self.send_html(404, "not found")
 
     def do_POST(self):
@@ -287,6 +291,12 @@ def test_agent_search_contract(engine):
     status, scraped = call("/open", {"url": f"{MOCK_ORIGIN}/blocked", "slice_id": blocked["outline"][0]["slice_id"]})
     assert status == 200
     assert "cedar elm" in scraped["content"]
+    assert any(warning["code"] == "partial" for warning in blocked["warnings"])
+
+    status, shell = call("/inspect", {"url": f"{MOCK_ORIGIN}/js-shell", "query": "cedar elm"})
+    assert status == 200
+    assert shell["outline"]
+    assert any(warning["code"] == "partial" for warning in shell["warnings"])
 
     status, locked2 = call("/inspect", {"url": f"{MOCK_ORIGIN}/private2", "query": "cedar coil"})
     assert status == 200

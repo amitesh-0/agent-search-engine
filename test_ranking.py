@@ -10,6 +10,7 @@ from engine.search import (
     parse_search_results,
     query_variants,
     rank_source_results,
+    role_source_score,
 )
 
 
@@ -147,6 +148,16 @@ def test_official_domain_routing_and_role_variants():
     assert "pricing" in finance and "limits" in engineering and "compliance" in security
 
 
+def test_role_source_boost_prefers_pricing_path_even_with_generic_snippet():
+    items = [
+        item("https://example.test/docs", "Overview", "Cloudflare Workers option for your team.", None),
+        item("https://example.test/pricing", "Plans", "Cloudflare Workers option for your team.", None),
+    ]
+    results = rank_source_results(items, "Cloudflare Workers paid plan", "finance", None)
+    assert results[0]["url"].endswith("/pricing")
+    assert "role source match" in results[0]["why"]
+
+
 def test_role_specific_ranking_picks_different_sources():
     items = [
         item("https://developers.cloudflare.com/workers/platform/pricing", "Workers pricing and paid plans",
@@ -165,6 +176,61 @@ def test_role_specific_ranking_picks_different_sources():
     assert all("role match" in result["why"] for result in (finance[0], engineering[0], security[0]))
 
 
+def test_role_profiles_rank_cloudflare_aws_and_gcp_official_sources():
+    platforms = [
+        (
+            "Cloudflare Workers",
+            "serverless compute option for teams",
+            "https://developers.cloudflare.com/workers/platform/pricing",
+            "https://developers.cloudflare.com/workers/platform/limits",
+            "https://developers.cloudflare.com/workers/platform/compliance",
+        ),
+        (
+            "AWS Lambda",
+            "serverless compute option for teams",
+            "https://aws.amazon.com/lambda/pricing/",
+            "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html",
+            "https://docs.aws.amazon.com/lambda/latest/dg/lambda-security.html",
+        ),
+        (
+            "Google Cloud Run",
+            "serverless compute option for teams",
+            "https://cloud.google.com/run/pricing",
+            "https://cloud.google.com/run/quotas",
+            "https://cloud.google.com/run/docs/securing/security",
+        ),
+    ]
+    for platform, snippet, pricing_url, limits_url, security_url in platforms:
+        items = [
+            item(pricing_url, f"{platform} pricing", f"{platform} {snippet}; pricing overview and paid plans.", None),
+            item(limits_url, f"{platform} limits and quotas", f"{platform} {snippet}; limits and quotas reference.", None),
+            item(security_url, f"{platform} security and compliance", f"{platform} {snippet}; security and compliance overview.", None),
+        ]
+        for role, expected, variant_term in (
+            ("finance", pricing_url, "pricing"),
+            ("engineering", limits_url, "quotas"),
+            ("security", security_url, "iam"),
+        ):
+            variants = query_variants(f"{platform} launch review", role)
+            assert variant_term in variants[0].lower(), (platform, role, variants[0])
+            results = rank_source_results(items, f"{platform} launch review", role, None)
+            assert results[0]["url"] == expected.rstrip("/"), (platform, role, results[0])
+            assert "role source match" in results[0]["why"]
+            assert "role match" in results[0]["why"]
+
+    compliance = item(
+        "https://cloudrun.example/security/compliance",
+        "Cloud Run security and compliance",
+        "Cloud Run security controls and compliance.",
+        None,
+    )
+    role_result = rank_source_results([compliance], "Google Cloud Run launch review", "security", None)[0]
+    baseline_result = rank_source_results([compliance], "Google Cloud Run launch review", None, None)[0]
+    assert role_result["trust"] > baseline_result["trust"]
+    assert "role source match" in role_result["why"]
+    assert role_source_score(compliance, "security engineer") == 1.0
+
+
 def test_sec_form_mismatch_loses_to_official_company_balance_sheet():
     query = "What are Microsoft's cash and short-term investments on its balance sheet for fiscal year 2023?"
     sec_item = item("https://www.sec.gov/Archives/edgar/data/789019/000095017023001409/msft-20230331.htm",
@@ -179,6 +245,25 @@ def test_sec_form_mismatch_loses_to_official_company_balance_sheet():
     results = rank_source_results([sec_item, scribd, ir_item], query, None, None)
     assert results[0]["url"] == ir_item["url"]
     assert "official company source" in results[0]["why"]
+
+
+def test_official_ir_wrong_fiscal_year_is_demoted():
+    query = "Microsoft FY2023 annual report Balance Sheets Cash and cash equivalents Short-term investments 2023 2022"
+    wrong = item("https://www.microsoft.com/en-us/investor/earnings/fy-2024-q4/balance-sheets",
+                 "FY24 Q4 - Balance Sheets - Investor Relations",
+                 "June 30 2024 cash and cash equivalents 18,315 short-term investments 57,228.", "2024-07-30")
+    right = item("https://www.microsoft.com/en-us/investor/earnings/fy-2023-q4/balance-sheets",
+                 "FY23 Q4 - Balance Sheets - Investor Relations",
+                 "June 30 2023 cash and cash equivalents 34,704 short-term investments 76,558.", None)
+    results = rank_source_results([wrong, right], query, None, None)
+    assert results[0]["url"] == right["url"]
+    assert "version/date mismatch" in results[1]["why"]
+
+
+def test_query_variants_keep_explicit_as_of_constraints():
+    variants = query_variants("Django latest LTS series as of December 31, 2025 official release notes")
+    assert all("2025" in variant for variant in variants)
+    assert any("as of december 31, 2025" in variant.lower() for variant in variants)
 
 
 def test_version_specific_and_as_of_ranking_rejects_future_release():

@@ -91,3 +91,32 @@ def test_exa_contents_fetches_and_caches_text(monkeypatch):
     assert asyncio.run(exa.exa_contents("https://example.test/page")) == "# Title\n\nPage body text."
     assert asyncio.run(exa.exa_contents("https://example.test/page")) == "# Title\n\nPage body text."
     assert len(calls) == 1
+
+
+def test_exa_contents_meta_requests_fresh_content_and_reports_cache_source(monkeypatch):
+    exa.CONTENTS_CACHE.clear()
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        payload = json.loads(request.content)
+        assert payload["maxAgeHours"] == 0
+        assert payload["livecrawlTimeout"] > 0
+        return httpx.Response(200, json={
+            "results": [{"url": "https://example.test/page", "text": "# Fresh page\n\nNew content."}],
+            "statuses": [{"id": "https://example.test/page", "status": "success", "source": "cached"}],
+        })
+
+    real_client = httpx.AsyncClient
+
+    class MockClient(real_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setenv("EXA_API_KEY", "test-key")
+    monkeypatch.setenv("EXA_CONTENTS_URL", "https://api.exa.test/contents")
+    monkeypatch.setattr(exa.httpx, "AsyncClient", MockClient)
+    meta = asyncio.run(exa.exa_contents_meta("https://example.test/page", max_age_hours=0))
+    assert meta == {"text": "# Fresh page\n\nNew content.", "source": "cached"}
+    assert len(calls) == 1

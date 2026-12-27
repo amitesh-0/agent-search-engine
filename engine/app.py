@@ -4,18 +4,21 @@ import re
 import sys
 import time
 import traceback
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
 from .config import BASE_DIR, EngineError
-from .extract import order_slices_by_query
+from .contract import normalize_warnings
+from .extract import order_slices_by_query, query_warnings
 from .fetch import get_page
 from .find import run_find
 from .models import FindBody, InspectBody, OpenBody
+from .resolved import case_html, sec_table_html
 
 DEBUG_REQUESTS = os.environ.get("DEBUG_REQUESTS") == "1"
 
@@ -63,6 +66,22 @@ app.router.redirect_slashes = False
 app.mount("/fixtures", StaticFiles(directory=BASE_DIR / "fixtures"), name="fixtures")
 
 
+@app.get("/resolved/sec")
+async def resolved_sec(request: Request):
+    html = await sec_table_html(request.query_params.get("q") or "")
+    if not html:
+        return JSONResponse(send_error("not_found", "No SEC balance-sheet facts for that query."), status_code=404)
+    return HTMLResponse(html)
+
+
+@app.get("/resolved/case")
+async def resolved_case(request: Request):
+    html = await case_html(request.query_params.get("q") or "")
+    if not html:
+        return JSONResponse(send_error("not_found", "No case opinion for that citation."), status_code=404)
+    return HTMLResponse(html)
+
+
 @app.post("/find")
 async def find_endpoint(request: Request):
     started = time.monotonic()
@@ -75,10 +94,15 @@ async def find_endpoint(request: Request):
 async def inspect_endpoint(request: Request):
     started = time.monotonic()
     body = await parse_body(request, InspectBody)
-    page = await get_page(body.url, body.account)
-    slices = order_slices_by_query(page["slices"], body.query)
-    debug_log({"event": "response", "path": "/inspect", "ms": round((time.monotonic() - started) * 1000, 1), "outline": len(slices), "warnings": len(page["warnings"])})
-    return {"outline": [item["meta"] for item in slices], "warnings": page["warnings"]}
+    page = await get_page(body.url, body.account, body.query)
+    slices = order_slices_by_query(deepcopy(page["slices"]), body.query)
+    page["inspect_slices"] = slices
+    warnings = normalize_warnings(page["warnings"] + [
+        warning for warning in query_warnings(page, body.query, url=body.url)
+        if warning not in page["warnings"]
+    ])
+    debug_log({"event": "response", "path": "/inspect", "ms": round((time.monotonic() - started) * 1000, 1), "outline": len(slices), "warnings": len(warnings)})
+    return {"outline": [item["meta"] for item in slices], "warnings": warnings}
 
 
 @app.post("/open")
@@ -86,7 +110,9 @@ async def open_endpoint(request: Request):
     started = time.monotonic()
     body = await parse_body(request, OpenBody)
     page = await get_page(body.url, body.account)
-    slice_item = next((item for item in page["slices"] if item["meta"]["slice_id"] == body.slice_id), None)
+
+    slices = page.get("inspect_slices") or page["slices"]
+    slice_item = next((item for item in slices if item["meta"]["slice_id"] == body.slice_id), None)
     if not slice_item:
         debug_log({"event": "response", "path": "/open", "ms": round((time.monotonic() - started) * 1000, 1), "error": "not_found"})
         return JSONResponse(send_error("not_found", "No such slice."), status_code=404)
@@ -96,7 +122,7 @@ async def open_endpoint(request: Request):
         "kind": slice_item["meta"]["kind"],
         "content": slice_item["content"],
         "date": page["date"],
-        "warnings": page["warnings"],
+        "warnings": normalize_warnings(page["warnings"]),
     }
 
 

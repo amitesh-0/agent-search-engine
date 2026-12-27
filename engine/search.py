@@ -31,6 +31,33 @@ FIRST_PERSON_RE = re.compile(r"\b(i|we)\s+(ran|tested|measured|benchmarked|tried
 SEC_QUERY_RE = re.compile(r"\b(10[- ]?[kq]|annual report|form 10|consolidated (?:balance sheets?|statements? (?:of )?(?:financial position|operations|cash flows))|financial statements?|balance sheet|inventor(?:y|ies)|total current assets|total assets|deferred tax|net property|property, plant)\b", re.I)
 LEGAL_QUERY_RE = re.compile(r"\b(case|supreme court|opinion|ruling|held|court|amendment|constitution|v\.)\b", re.I)
 MULTIHOP_RE = re.compile(r"\b(who|born|biography|namesake|laureate|founder|architect|designer|prize|first|history)\b", re.I)
+MULTIHOP_CHAIN_RE = re.compile(
+    r"\b(?:namesake|gave (?:his|her|its) name to|"
+    r"longest\b[^.?!]{0,60}\bwithin|"
+    r"named after|named for|after whom|namesake of|"
+    r"the (?:engineer|architect|designer|sculptor|scientist|physicist|chemist|astronomer|inventor|"
+    r"founder|author|writer|composer|artist|painter|president|ceo|leader|company|museum|city|"
+    r"building|tower|bridge|statue|telescope|mission|ship|university|school)\b[^.?!]{0,120}"
+    r"\b(?:who|that|which|named|designed|built|founded|created|painted|sculpted|discovered|invented|"
+    r"located|housed|born|headquartered)\b|"
+    r"(?:same|both)\b[^.?!]{0,100}\b(?:engineer|architect|designer|person|company|city|country|"
+    r"museum|tower|bridge|statue|telescope|prize|award|born|designed|built|founded|created|painted|"
+    r"sculpted|discovered|invented)\b|"
+    r"\b(?:common|connection|relationship) between\b|"
+    r"\b(?:birth(?: year| date|day)?|born|biography)\b[^.?!]{0,100}\b(?:engineer|architect|designer|"
+    r"sculptor|founder|author|person|man|woman|named for|named after|who)\b|"
+    r"\bwho\s+(?:designed|built|founded|created|wrote|painted|sculpted|discovered|invented|composed)\b"
+    r"[^.?!]{0,100}\b(?:and|also|but|whose|which)\b|"
+    r"(?:and|also)\s+(?:where|when|who|what)\b[^.?!]{0,80}\b(?:born|died|designed|built|founded|"
+    r"created|painted|discovered|invented|located|housed)\b)",
+    re.I,
+)
+BRIDGE_RELATION_RE = re.compile(
+    r"\b(?:named after|named for|designed by|built by|founded by|created by|painted by|sculpted by|"
+    r"discovered by|invented by|composed by|written by|born in|located in|housed in|headquartered in|"
+    r"won by|capital of|home to|member of|associated with|known for)\s+"
+    r"((?:[A-Z][\w'’-]*)(?:\s+(?:[A-Z][\w'’-]*|of|the|de|du|la|le|van|von)){0,4})",
+)
 AUTHORITY_DOMAINS = (
     (re.compile(r"\bdjango\b", re.I), ("docs.djangoproject.com",)),
     (re.compile(r"\b(?:golang|go\s+(?:language|programming|feature|release|version|first|latest|previous|newest))\b|\bgo\s+1\.\d+\b", re.I), ("go.dev",)),
@@ -41,15 +68,32 @@ AUTHORITY_DOMAINS = (
     (re.compile(r"\bcloudflare\b", re.I), ("developers.cloudflare.com",)),
     (re.compile(r"\b(aws|lambda)\b", re.I), ("docs.aws.amazon.com",)),
     (re.compile(r"\b(google cloud|cloud run)\b", re.I), ("cloud.google.com",)),
+    (re.compile(r"\bnobel\b", re.I), ("nobelprize.org",)),
 )
 ROLE_EXPANSIONS = (
     (re.compile(r"\b(disaster|relief|emergency|crisis|humanitarian|rescue)\b", re.I), "crisis management emergency teams temporary foodservice"),
     (re.compile(r"\b(festival|event|concert|open[- ]air|planner|organizer)\b", re.I), "open-air festivals events crowds"),
     (re.compile(r"\b(community|course|training|workshop|class|official|school)\b", re.I), "community development culinary training"),
     (re.compile(r"\b(health|inspect\w*|regulat\w*|permit|compliance|safety)\b", re.I), "health requirements regulation inspection"),
-    (re.compile(r"\b(finance|financial|account\w*|billing|budget|procurement|purchas\w*|cfo|treasur\w*)\b", re.I), "pricing cost billing paid plan enterprise"),
-    (re.compile(r"\b(engineer\w*|developer|devops|platform|architect\w*|technical|backend|software)\b", re.I), "documentation limits runtime cpu memory architecture implementation"),
-    (re.compile(r"\b(security|compliance|risk|audit|privacy|infosec|governance|legal)\b", re.I), "security compliance soc 2 encryption isolation data protection policy"),
+    (re.compile(r"\b(finance|financial|account\w*|billing|budget|procurement|purchas\w*|cfo|treasur\w*)\b", re.I), "pricing cost billing paid plan enterprise budgets"),
+    (re.compile(r"\b(engineer\w*|developer|devops|platform|architect\w*|technical|backend|software)\b", re.I), "documentation docs limits quotas runtime cpu memory architecture implementation"),
+    (re.compile(r"\b(security|compliance|risk|audit|privacy|infosec|governance|legal)\b", re.I), "security compliance soc2 soc 2 iam encryption isolation data protection policy"),
+)
+ROLE_CORE = (
+    (re.compile(r"\b(finance|financial|account\w*|billing|budget|procurement|purchas\w*|cfo|treasur\w*)\b", re.I),
+     ("pricing", "billing", "cost")),
+    (re.compile(r"\b(engineer\w*|developer|devops|platform|architect\w*|technical|backend|software)\b", re.I),
+     ("limits", "quotas", "memory")),
+    (re.compile(r"\b(security|compliance|risk|audit|privacy|infosec|governance|legal)\b", re.I),
+     ("security", "isolation", "encryption")),
+)
+ROLE_SOURCE_HINTS = (
+    (re.compile(r"\b(finance|financial|account\w*|billing|budget|procurement|purchas\w*|cfo|treasur\w*)\b", re.I),
+     re.compile(r"pricing|plans?|billing|costs?|calculator|tco|budget|enterprise|fees?|charges?|free[- ]tier|paid", re.I)),
+    (re.compile(r"\b(engineer\w*|developer|devops|platform|architect\w*|technical|backend|software)\b", re.I),
+     re.compile(r"limits?|quotas?|runtime|concurrency|architecture|cpu|memory|deployment", re.I)),
+    (re.compile(r"\b(security|compliance|risk|audit|privacy|infosec|governance|legal)\b", re.I),
+     re.compile(r"security|compliance|trust|privacy|iam|encryption|isolation|shared[- ]responsibility|soc ?2|data protection|gdpr|hipaa|pci|fedramp|access control|key management|confidential", re.I)),
 )
 
 DEFAULT_WEIGHTS = {
@@ -64,6 +108,7 @@ DEFAULT_WEIGHTS = {
     "empirical": 0.5,
     "listicle": -1.5,
     "role": 3.5,
+    "role_source": 1.6,
     "recency": 1.25,
     "authority": 1.0,
     "official_ir": 2.2,
@@ -75,6 +120,7 @@ DEFAULT_WEIGHTS = {
     "entity_coverage": 1.2,
 }
 YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+FY_RE = re.compile(r"\bFY\s?['’]?(\d{2}|\d{4})\b", re.I)
 VERSION_QUERY_RE = re.compile(
     r"\b(?:postgresql|postgres|python|django|ruby|sqlite|golang|go|node(?:\.js)?|java|react|kubernetes|k8s|mysql|php|laravel|rails|numpy|pandas)\s+v?(\d+(?:\.\d+)*)\b",
     re.I,
@@ -86,6 +132,7 @@ MONTHS = {name: index for index, name in enumerate(
 )}
 AGGREGATOR_HOSTS = (
     "scribd.com", "studocu.com", "coursehero.com", "quizlet.com", "slideshare.net", "issuu.com", "yumpu.com", "dokumen.pub",
+    "capterra.com", "g2.com", "trustradius.com", "getapp.com", "softwareadvice.com",
 )
 ENTITY_SKIP = {
     "a", "an", "the", "this", "that", "these", "those", "i", "we", "you", "it", "my", "our", "your",
@@ -139,7 +186,7 @@ def core_query(query):
 def entity_phrases(query):
     text = clean_query(query)
     phrases = []
-    for match in re.finditer(r"\b[A-Z][A-Za-z0-9-]*(?:\s+[A-Z][A-Za-z0-9-]*)*\b", text):
+    for match in re.finditer(r"\b[A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*)*\b", text):
         phrase = match.group(0).strip()
         parts = phrase.split()
         while parts and parts[0].lower() in ENTITY_SKIP:
@@ -160,6 +207,15 @@ def role_expansion(role):
                 if term not in terms:
                     terms.append(term)
     return " ".join(terms)
+
+
+def role_core_terms(role):
+    if not role:
+        return set()
+    for pattern, terms in ROLE_CORE:
+        if pattern.search(role):
+            return {normalize_term(term) for term in terms}
+    return set()
 
 
 def authority_targets(query):
@@ -206,7 +262,12 @@ def _query_form(query):
 
 
 def _years(text):
-    return {int(match.group(0)) for match in YEAR_RE.finditer(str(text))}
+    value = str(text)
+    years = {int(match.group(0)) for match in YEAR_RE.finditer(value)}
+    for match in FY_RE.finditer(value):
+        raw = match.group(1)
+        years.add(int(raw) if len(raw) == 4 else 2000 + int(raw))
+    return years
 
 
 def _is_sec_match(query):
@@ -231,9 +292,20 @@ def official_ir_score(item, query):
     if not re.search(r"investor|earnings|annual[-_]?report|balance[-_]?sheet|financial[-_ ](?:statements?|results?)|10-[kq]|sec[-_ ]filings?", f"{path} {title}"):
         return 0.0
     host_score, title_prefix = entity_features(item, entity_phrases(query))
-    if host_score >= 0.5 or title_prefix >= 1 or host.startswith(("investors.", "ir.")):
-        return 1.0
-    return 0.0
+    if not (host_score >= 0.5 or title_prefix >= 1 or host.startswith(("investors.", "ir."))):
+        return 0.0
+    years = _years(query)
+    hay_years = _years(f"{path} {title}")
+    if years:
+        if hay_years and not (years & hay_years):
+            return 0.0
+        if not hay_years:
+            return 0.4
+    form = _query_form(query)
+    hay_form = _detect_form(f"{path} {title}")
+    if form and hay_form and hay_form != form:
+        return 0.15
+    return 1.0
 
 
 def query_versions(query):
@@ -359,9 +431,33 @@ def extra_queries(query, role=None):
     return unique[:2]
 
 
+def _constraint_terms(query):
+    terms = []
+
+    def add(value):
+        value = re.sub(r"\s+", " ", str(value)).strip()
+        if value and value.lower() not in {item.lower() for item in terms}:
+            terms.append(value)
+
+    for match in AS_OF_RE.finditer(query):
+        add(match.group(0))
+    for match in FY_RE.finditer(query):
+        add(match.group(0))
+    for match in YEAR_RE.finditer(query):
+        if str(match.group(0)) not in " ".join(terms):
+            add(match.group(0))
+    for match in VERSION_QUERY_RE.finditer(query):
+        add(match.group(1))
+    for match in DOTTED_VERSION_RE.finditer(query):
+        if match.group(1) not in " ".join(terms):
+            add(match.group(1))
+    return terms
+
+
 def query_variants(query, role=None):
     cleaned = clean_query(query)
     core = core_query(cleaned)
+    constraints = _constraint_terms(query)
     entities = entity_phrases(query)
     if entities:
         broad = " ".join(entities)
@@ -386,8 +482,12 @@ def query_variants(query, role=None):
     variants = []
     for value in values:
         value = re.sub(r"\s+", " ", value).strip()
-        if value and value.lower() not in {item.lower() for item in variants}:
-            variants.append(value)
+        if value:
+            missing = [term for term in constraints if term.lower() not in value.lower()]
+            if missing:
+                value = f"{value} {' '.join(missing)}"
+            if value.lower() not in {item.lower() for item in variants}:
+                variants.append(value)
     return variants
 
 
@@ -426,7 +526,10 @@ def canonical_url(url):
             return canonical_url(value)
         query.append((key, value))
     path = parts.path.rstrip("/") or "/"
-    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(sorted(query)), ""))
+    netloc = parts.netloc.lower()
+    if netloc == "docs.cloud.google.cn":
+        netloc = "docs.cloud.google.com"
+    return urlunsplit((parts.scheme.lower(), netloc, path, urlencode(sorted(query)), ""))
 
 
 def _valid_url(base_url, href):
@@ -668,8 +771,110 @@ def role_score(item, role_terms):
     if not role_terms:
         return 0.0
     parts = urlsplit(item["url"])
-    text_terms = _stem_set(f"{item.get('title', '')} {item.get('snippet', '')} {unquote(parts.path)}")
-    return sum(1 for term in role_terms if term in text_terms) / len(role_terms)
+    title = item.get("title") or ""
+    snippet = item.get("snippet") or ""
+    path = unquote(parts.path)
+    text_terms = _stem_set(f"{title} {snippet} {path}")
+    hits = [term for term in role_terms if term in text_terms]
+    if not hits:
+        return 0.0
+    score = len(hits) / len(role_terms)
+    title_terms = _stem_set(title)
+    title_hits = sum(1 for term in hits if term in title_terms)
+    if title_hits:
+        score = max(score, 0.5 + 0.5 * title_hits / len(role_terms))
+    return min(1.0, score)
+
+
+def role_source_score(item, role):
+    if not role:
+        return 0.0
+    parts = urlsplit(item["url"])
+    hay = f"{parts.hostname or ''} {unquote(parts.path)} {item.get('title', '')} {item.get('snippet', '')}"
+    scores = [
+        1.0 if source_pattern.search(hay) else 0.0
+        for role_pattern, source_pattern in ROLE_SOURCE_HINTS
+        if role_pattern.search(role)
+    ]
+    return max(scores) if scores else 0.0
+
+
+def is_multihop_query(query):
+    text = str(query or "")
+    if not text:
+        return False
+    if MULTIHOP_CHAIN_RE.search(text):
+        return True
+    multi_entities = [phrase for phrase in entity_phrases(text) if len(phrase.split()) >= 2]
+    if len(multi_entities) >= 2 and re.search(
+        r"\b(?:who|born|birth|biography|designed|built|founded|created|named|prize|award|history|"
+        r"connection|common|same|both|engineer|architect|designer|located|housed|invented|discovered)\b",
+        text,
+        re.I,
+    ):
+        return True
+    return False
+
+
+def _clean_bridge_phrase(phrase):
+    value = re.sub(r"\s+", " ", str(phrase or "")).strip(" .,:;|-–—\"'()")
+    parts = value.split()
+    while parts and parts[0].lower() in ENTITY_SKIP:
+        parts = parts[1:]
+    return " ".join(parts)
+
+
+def bridge_entities(results, query, limit=2):
+    query_norm = {normalize_term(word) for word in words(query)}
+    candidates = {}
+    order = 0
+    for result_index, item in enumerate(results[:6]):
+        title = item.get("title") or ""
+        snippet = item.get("snippet") or ""
+        text = f"{title} {snippet}"
+        relation_phrases = {
+            _clean_bridge_phrase(match.group(1)).lower()
+            for match in BRIDGE_RELATION_RE.finditer(text)
+        }
+        phrases = list(entity_phrases(text)) + [
+            match.group(1) for match in BRIDGE_RELATION_RE.finditer(text)
+        ]
+        for raw_phrase in phrases:
+            phrase = _clean_bridge_phrase(raw_phrase)
+            phrase_words = words(phrase)
+            if len(phrase_words) < 2:
+                continue
+            normalized = {normalize_term(word) for word in phrase_words}
+            if not normalized or all(word in query_norm for word in normalized):
+                continue
+            low = phrase.lower()
+            score = 0.0
+            if low in relation_phrases:
+                score += 2.5
+            if low in title.lower():
+                score += 0.75
+            else:
+                score += 0.25
+            score += max(0.0, 1.0 - 0.2 * result_index)
+            score += min(len(phrase_words), 3) * 0.1
+            previous = candidates.get(low)
+            if previous is None:
+                candidates[low] = (score, order, phrase)
+                order += 1
+            elif score > previous[0]:
+                candidates[low] = (score, previous[1], phrase)
+    ranked = sorted(candidates.values(), key=lambda item: (-item[0], item[1]))
+    return [phrase for _score, _order, phrase in ranked[:limit]]
+
+
+def second_hop_query(bridge, query, limit=12):
+    focus = [
+        token for token in WORD_RE.findall(clean_query(query))
+        if token.lower() not in STOP_WORDS
+    ]
+    focus = focus[:limit]
+    tail = " ".join(focus) if focus else clean_query(query)
+    return f"{bridge} {tail}".strip()
 
 
 def recency_score(age):
@@ -743,6 +948,7 @@ def _trust_from_features(features, spam):
         + 0.08 * features["authority"]
         + 0.10 * features["official_ir"]
         + 0.05 * features["version_match"]
+        + 0.06 * features["role_source"]
         + 0.08 * features["entity_coverage"]
         - 0.15 * features["aggregator"]
         - 0.10 * features["future"]
@@ -798,7 +1004,7 @@ def rank_candidates(items, query, role, max_age):
         return []
 
     query_terms = {normalize_term(word) for word in words(query)}
-    role_terms = {normalize_term(word) for word in words(role_expansion(role) or role or "")}
+    role_terms = role_core_terms(role) or {normalize_term(word) for word in words(role_expansion(role) or role or "")}
     exact_ids = list(dict.fromkeys(match.group(0) for match in ID_RE.finditer(query)))
     phrases = query_phrases(query)
     entities = entity_phrases(query)
@@ -848,6 +1054,7 @@ def rank_candidates(items, query, role, max_age):
         listicle = listicle_score(item)
         empirical = empirical_score(item, listicle)
         role_match = role_score(item, role_terms)
+        role_source = role_source_score(item, role)
         recency = recency_score(item["age"])
         spam = spam_score(item, snippet_counts)
         is_spam = spam >= 2.0
@@ -871,6 +1078,7 @@ def rank_candidates(items, query, role, max_age):
             "empirical": empirical,
             "listicle": listicle,
             "role": role_match,
+            "role_source": role_source,
             "recency": recency,
             "entity_coverage": coverage,
         }
@@ -941,7 +1149,7 @@ def _why_excerpt(item, query, limit=90):
     return excerpt
 
 
-def format_results(scored, limit=10, query=""):
+def format_results(scored, limit=3, query=""):
     results = []
     for item in scored[:limit]:
         features = item["features"]
@@ -974,6 +1182,8 @@ def format_results(scored, limit=10, query=""):
             signals.append("measured test")
         if features["role"] >= 0.5:
             signals.append("role match")
+        if features.get("role_source", 0) >= 1:
+            signals.append("role source match")
         if features["listicle"] >= 1:
             signals.append("listicle/affiliate")
         if item["spam"]:
