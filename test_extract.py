@@ -593,8 +593,8 @@ def test_timeline_go_series_respects_as_of_and_initial_release():
     assert "Go 1.24.0 — February 11, 2025" in newest
     assert "1.25" not in newest and "1.26" not in newest
     previous = _timeline_line(html, "previous to newest Go feature series release as of March 1 2025")
-    assert "Go 1.24.0 — February 11, 2025" in previous
     assert "Go 1.23.0 — August 13, 2024" in previous
+    assert "Go 1.24.0" not in previous
     assert "1.24.1" not in previous
 
 
@@ -610,8 +610,8 @@ def test_timeline_django_lts_as_of_and_previous_lts():
     assert "Django 5.2 LTS — April 2, 2025" in latest
     assert "6.0" not in latest and "5.1" not in latest
     previous = _timeline_line(html, "Django previous to latest LTS series as of December 31, 2025 original release date")
-    assert "Django 5.2 LTS — April 2, 2025" in previous
     assert "Django 4.2 LTS — April 3, 2023" in previous
+    assert "Django 5.2 LTS" not in previous
     assert "6.0" not in previous and "5.1" not in previous
 
 
@@ -627,8 +627,8 @@ def test_timeline_ruby_sqlite_major_constraint_and_initial_series_release():
     assert "Ruby 3.4.0 — December 25, 2024" in newest
     assert "3.5" not in newest and "2.7" not in newest
     previous = _timeline_line(ruby, "previous to newest Ruby 3.x series release as of January 31 2025")
-    assert "Ruby 3.4.0 — December 25, 2024" in previous
     assert "Ruby 3.3.0 — December 25, 2023" in previous
+    assert "Ruby 3.4.0" not in previous
 
     sqlite = """<main><h1>SQLite Release Log</h1>
       <p>2025-08-01 (3.50.0) adds features.</p>
@@ -640,8 +640,8 @@ def test_timeline_ruby_sqlite_major_constraint_and_initial_series_release():
     assert "SQLite 3.49.0 — January 29, 2025" in newest
     assert "3.50" not in newest and "3.48" not in newest
     previous = _timeline_line(sqlite, "previous to newest SQLite 3.x minor series release as of June 1 2025")
-    assert "SQLite 3.49.0 — January 29, 2025" in previous
     assert "SQLite 3.48.0 — January 14, 2025" in previous
+    assert "SQLite 3.49.0" not in previous
 
 
 def test_timeline_acl_editions_and_accepted_paper_counts():
@@ -654,8 +654,8 @@ def test_timeline_acl_editions_and_accepted_paper_counts():
     assert "ACL 2025 — 1,234 accepted papers" in newest
     assert "ACL 2024" not in newest
     previous = _timeline_line(html, "ACL main conference edition before most recent accepted papers")
-    assert "ACL 2025 — 1,234 accepted papers" in previous
     assert "ACL 2024 — 1,111 accepted papers" in previous
+    assert "ACL 2025" not in previous
 
 
 def _key_evidence_line(html, query):

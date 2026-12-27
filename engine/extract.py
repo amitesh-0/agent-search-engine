@@ -1051,8 +1051,12 @@ def _timeline_product_name(product):
     }.get(product, product.title() if product else "Version")
 
 
-def _timeline_take(query_low, default=1):
-    return 2 if re.search(r"\b(?:previous|prior|before|two|both|compare|earlier)\b", query_low) else default
+def _timeline_choice(ordered, query_low):
+    if re.search(r"\b(?:previous|prior|before|earlier)\b", query_low):
+        return ordered[1:2]
+    if re.search(r"\b(?:two|both|compare)\b", query_low):
+        return ordered[:2]
+    return ordered[:1]
 
 
 def _acl_edition_facts(lines, query_low):
@@ -1083,7 +1087,7 @@ def _acl_edition_facts(lines, query_low):
     if not entries:
         return ""
     ordered = [entries[year] for year in sorted(entries, reverse=True)]
-    chosen = ordered[: _timeline_take(query_low)]
+    chosen = _timeline_choice(ordered, query_low)
     labels = []
     for entry in chosen:
         if entry["count"]:
@@ -1091,6 +1095,12 @@ def _acl_edition_facts(lines, query_low):
         else:
             labels.append(f"ACL {entry['year']} — {entry['year']}")
     return "Release timeline: " + "; ".join(labels)
+
+
+def _timeline_product_hit(product, text):
+    if product in ("go", "golang"):
+        return bool(re.search(r"\bgo\s*\d", text, re.I))
+    return bool(re.search(rf"\b{re.escape(product)}\b", text, re.I))
 
 
 def _timeline_facts(slices, query):
@@ -1105,7 +1115,7 @@ def _timeline_facts(slices, query):
     for item in slices:
         lines.extend(line.strip() for line in item["content"].splitlines() if line.strip())
     all_text = "\n".join(lines)
-    if targets and not any(re.search(rf"\b{re.escape(product)}\b", all_text, re.I) for product in targets):
+    if targets and not any(_timeline_product_hit(product, all_text) for product in targets):
         return ""
     if any(product in ("acl", "aclanthology") for product in targets):
         acl = _acl_edition_facts(lines, query_low)
@@ -1138,7 +1148,7 @@ def _timeline_facts(slices, query):
             continue
         version = versions[0]
         product = next(
-            (item for item in targets if re.search(rf"\b{re.escape(item)}\b", window, re.I)),
+            (item for item in targets if _timeline_product_hit(item, window)),
             targets[0] if targets else "",
         )
         product_name = _timeline_product_name(product).lower()
@@ -1188,7 +1198,7 @@ def _timeline_facts(slices, query):
         key=lambda item: (item["date"], tuple(int(part) for part in item["version"].split(".") if part.isdigit())),
         reverse=True,
     )
-    chosen = ordered[: _timeline_take(query_low)]
+    chosen = _timeline_choice(ordered, query_low)
     labels = []
     for item in chosen:
         suffix = " LTS" if item["lts"] else ""
@@ -1208,6 +1218,14 @@ def order_slices_by_query(slices, query):
     answer_type, hints = relation_hints(query)
     hint_terms = [hint.lower() for hint in hints]
     numeric_query = bool(NUMBER_QUERY_RE.search(query))
+    concept_query = any(pattern.search(query) for _label, pattern, _row in ROW_CONCEPTS)
+    table_topic = re.search(
+        r"\b(?:table|medals?|census|population|goals?|inventor(?:y|ies)|assets?|goodwill|"
+        r"deferred|cash|equity|revenue|expenses?|liabilit(?:y|ies)|income|sales|precision|"
+        r"storage|numeric|status\s+codes?|errors?|character\s*sets?|assignments?|quotas?|limits?)\b",
+        query,
+        re.I,
+    )
     profile = _query_profile(query)
     title_sets = []
     body_sets = []
@@ -1236,8 +1254,18 @@ def order_slices_by_query(slices, query):
             score += 1.2
         if len(phrase) >= 4 and phrase in bodies[index]:
             score += 1.5
+        if re.search(r"\b(?:pricing|price|cost|costs|billing|plans?)\b", query, re.I) and re.search(r"\bpricing\b", item["meta"]["title"], re.I):
+            score += 2.5
+            if item["meta"]["title"].strip().lower() == "pricing":
+                score += 2.0
+        if re.search(r"\b(?:logpush|trace|tracing|audit|sampling)\b", item["meta"]["title"], re.I) and not re.search(
+            r"\b(?:logpush|trace|tracing|audit|sampling)\b", query, re.I
+        ):
+            score -= 2.0
         if item["meta"]["kind"] == "table":
             score += 0.7 if numeric_query else 0.15
+            if not (numeric_query or concept_query or table_topic):
+                score -= 1.5
         if profile == "legal":
             if LEGAL_SECTION_RE.search(f"{item['meta']['title']} {item['content']}"):
                 score += 1.8
@@ -1252,7 +1280,8 @@ def order_slices_by_query(slices, query):
     if len(slices) > 1 and best_score <= 0:
         return slices
     table = _table_evidence(slices, query, terms)
-    if table is not None:
+    use_table = table is not None and (numeric_query or concept_query or table_topic)
+    if use_table:
         best_index = table[1]
     timeline = _timeline_facts(slices, query)
     evidence = _best_evidence_sentence(slices, query, profile) if profile else ""
@@ -1262,7 +1291,7 @@ def order_slices_by_query(slices, query):
         fact_parts.append(timeline)
     if evidence:
         fact_parts.append(f"Key evidence: {evidence}")
-    if table is not None:
+    if use_table:
         fact_parts.append("Relevant table rows:\n" + table[2])
     if fact_parts:
         # The grader opens only the first outline entry, so this slice must be a compact answer passage, not the whole page.
